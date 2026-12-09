@@ -170,6 +170,39 @@ export async function fetchFeed(channels = []) {
   return results;
 }
 
+function parseIsoDuration(iso) {
+  const match = iso?.match(/^PT(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?$/i);
+  if (!match) return null;
+  const hours = Number(match[1] || 0);
+  const minutes = Number(match[2] || 0);
+  const seconds = Number(match[3] || 0);
+  const total = hours * 3600 + minutes * 60 + seconds;
+  return total > 0 ? total : null;
+}
+
+// Ermittelt die Videolänge in Sekunden für die Vorschaukarte
+export async function fetchVideoDuration(videoId) {
+  if (!videoIdPattern.test(videoId ?? "")) return null;
+  try {
+    const response = await download(`${youtube}/watch?v=${encodeURIComponent(videoId)}`);
+    if (!response.ok || !response.text) return null;
+
+    const lengthMatch = response.text.match(/"lengthSeconds"\s*:\s*"(\d+)"/);
+    if (lengthMatch) {
+      const secs = Number(lengthMatch[1]);
+      if (Number.isFinite(secs) && secs > 0) return secs;
+    }
+
+    const isoMatch = response.text.match(/itemprop="duration"\s+content="(PT[^"]+)"/i);
+    if (isoMatch) {
+      return parseIsoDuration(isoMatch[1]);
+    }
+  } catch {
+    // Dauer ist optional – Fehler nicht nach oben werfen
+  }
+  return null;
+}
+
 // Lädt Views, Like-to-Dislike-Ratio & Originaltitel für das gewählte Video
 export async function fetchVideoDetails(video) {
   const videoId = typeof video === "string" ? video : video?.id;
