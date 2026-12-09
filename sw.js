@@ -1,4 +1,4 @@
-const CACHE_NAME = "daycue-shell-v14";
+const CACHE_NAME = "daycue-shell-v15";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
@@ -12,7 +12,6 @@ const SHELL_ASSETS = [
   "./assets/icon-192.png",
   "./assets/icon-512.png",
   "./assets/daycue-logo.png",
-  "./assets/we-are-going-en.vtt",
   "./assets/fonts/geist-latin.woff2",
   "./assets/fonts/dm-sans-latin.woff2",
   "./assets/fonts/outfit-latin.woff2"
@@ -38,18 +37,16 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
+  // Network-First für Code & HTML, damit Updates auf GitHub Pages sofort greifen
   event.respondWith(
-    caches.match(req).then((cached) => {
-      const fetchPromise = fetch(req)
-        .then((networkRes) => {
-          if (networkRes && networkRes.ok) {
-            const copy = networkRes.clone();
-            caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
-          }
-          return networkRes;
-        })
-        .catch(() => cached);
-      return cached || fetchPromise;
-    })
+    fetch(req)
+      .then((networkRes) => {
+        if (networkRes && networkRes.ok) {
+          const copy = networkRes.clone();
+          caches.open(CACHE_NAME).then((cache) => cache.put(req, copy));
+        }
+        return networkRes;
+      })
+      .catch(() => caches.match(req))
   );
 });
