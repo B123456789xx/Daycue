@@ -21,9 +21,9 @@
     <header class="topbar">
       <div class="brand">
         <div class="brand-logo" aria-hidden="true">
-          <img src="./assets/icon-192.png" alt="" width="38" height="38" />
+          <img src="./assets/icon-192.png" alt="" width="40" height="40" />
         </div>
-        <div>
+        <div class="brand-copy">
           <span class="brand-title">DayCue</span>
           <span class="brand-date" id="today-label"></span>
         </div>
@@ -48,14 +48,43 @@
 
       <!-- Aktives Tagesvideo: Cleane abgerundete Seamless-Box -->
       <section id="player-section" class="player-seamless-box hidden" aria-label="Gewähltes Video">
-        <div class="player-frame-wrap">
+        <div class="player-frame-wrap" id="player-frame-wrap">
           <iframe
             id="yt-player"
             title="DayCue Videoplayer"
             src=""
+            sandbox="allow-scripts allow-same-origin allow-presentation"
             allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
             allowfullscreen
           ></iframe>
+
+          <!-- Fängt ab Spielstart jede Mausbewegung, jeden Scroll & Klick ab, damit "Weitere Videos" nie aufgeht -->
+          <div id="player-touch-shield" class="player-touch-shield hidden" aria-label="Video pausieren oder fortsetzen"></div>
+
+          <!-- Verdeckt beim Pausieren und am Ende komplett "Weitere Videos" & Empfehlungen -->
+          <button id="player-shield-overlay" class="player-shield-overlay hidden" type="button">
+            <span class="shield-badge" id="player-shield-title">Video pausiert</span>
+            <span class="shield-sub" id="player-shield-sub">Klicken zum Weiterspielen</span>
+          </button>
+
+          <!-- Eigene ablenkungsfreie DayCue-Steuerleiste (kein YouTube-Button, keine Empfehlungen) -->
+          <div id="player-custom-controls" class="player-custom-controls hidden">
+            <button id="ctrl-play-pause" class="ctrl-btn" type="button" aria-label="Abspielen oder Pausieren">❚❚</button>
+            <span id="ctrl-time-current" class="ctrl-time">0:00</span>
+            <input
+              id="ctrl-scrubber"
+              class="ctrl-scrubber"
+              type="range"
+              min="0"
+              max="1000"
+              value="0"
+              step="1"
+              aria-label="Videoposition"
+            />
+            <span id="ctrl-time-total" class="ctrl-time">0:00</span>
+            <button id="ctrl-mute" class="ctrl-btn" type="button" aria-label="Ton an/aus">🔊</button>
+            <button id="ctrl-fullscreen" class="ctrl-btn" type="button" aria-label="Vollbild">⛶</button>
+          </div>
         </div>
 
         <div class="player-meta-seamless">
@@ -64,6 +93,8 @@
               <h1 id="player-original-title" class="player-original-title"></h1>
               <div class="player-subline">
                 <span id="player-channel" class="meta-channel"></span>
+                <span class="meta-dot" id="player-published-dot">•</span>
+                <span id="player-published" class="meta-date"></span>
                 <span class="meta-dot">•</span>
                 <span id="player-views" class="meta-views">Aufrufe werden geladen …</span>
               </div>
@@ -150,7 +181,7 @@
             <div>
               <h3>Tages- & Wochentags-Kontingent</h3>
               <p class="modal-hint">
-                Änderungen an Vorschlägen & Videos pro Wochentag werden erst <strong>nach 3 Tagen (am 4. Tag)</strong> für ein <strong>24h-Fenster</strong> freigeschaltet.
+                Änderungen an Vorschlägen, Videos pro Wochentag, Sperr-Uhrzeit, Videolänge & Tagessperre werden erst <strong>nach 3 Tagen (am 4. Tag)</strong> für ein <strong>24h-Fenster</strong> freigeschaltet.
               </p>
             </div>
             <button id="btn-request-quota-unlock" class="btn btn-secondary" type="button">
@@ -167,11 +198,11 @@
             </label>
             <label class="field-label">
               <span>Max. Videolänge (Minuten)</span>
-              <input id="setting-max-minutes" type="number" min="5" max="240" value="60" />
+              <input id="setting-max-minutes" type="number" min="5" max="240" value="60" disabled />
             </label>
             <label class="field-label">
               <span>Sperrzeit ab (Uhr)</span>
-              <input id="setting-cutoff-hour" type="number" min="0" max="23" value="21" />
+              <input id="setting-cutoff-hour" type="number" min="0" max="23" value="21" disabled />
             </label>
           </div>
 
@@ -182,11 +213,11 @@
 
           <div class="quota-actions-row">
             <label class="checkbox-label">
-              <input id="setting-block" type="checkbox" checked />
+              <input id="setting-block" type="checkbox" checked disabled />
               Tagessperre nach Kontingent aktiv
             </label>
             <button id="btn-save-quota" class="btn btn-primary hidden" type="button">
-              Kontingent speichern
+              Änderungen speichern
             </button>
           </div>
         </section>

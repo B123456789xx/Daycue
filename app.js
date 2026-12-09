@@ -1,6 +1,6 @@
 // app.js — Hauptsteuerung für DayCue
 
-import { fetchFeed, fetchVideoDetails, loadChannel } from "./youtube-feed.js";
+import { fetchFeed, fetchVideoDetails, fetchVideoDuration, loadChannel } from "./youtube-feed.js";
 import {
   buildSlateKey,
   getQuotaWindowStatus,
@@ -39,6 +39,17 @@ function formatViews(views) {
     return "Aufrufe nicht verfügbar";
   }
   return `${new Intl.NumberFormat("de-DE").format(views)} Aufrufe`;
+}
+
+function formatUploadDate(ts) {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString("de-DE", {
+    day: "numeric",
+    month: "short",
+    year: "numeric",
+  });
 }
 
 function formatCompactCount(num) {
@@ -179,31 +190,56 @@ async function renderPlayer(video, autoplay = true) {
   const playerSection = document.getElementById("player-section");
   const iframe = document.getElementById("yt-player");
 
+  const initialDateText = formatUploadDate(video.published);
   document.getElementById("player-original-title").textContent = video.originalTitle || video.title;
   document.getElementById("player-channel").textContent = video.channel || "YouTube";
+  document.getElementById("player-published").textContent = initialDateText;
+  document.getElementById("player-published").classList.toggle("hidden", !initialDateText);
+  document.getElementById("player-published-dot").classList.toggle("hidden", !initialDateText);
   document.getElementById("player-views").textContent = formatViews(video.viewCount);
   document.getElementById("player-ratio-value").textContent = "–";
   document.getElementById("player-ratio-counts").textContent = "Wird ermittelt …";
   document.getElementById("player-ratio-fill").style.width = "100%";
 
-  const targetSrc = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.id)}?autoplay=${autoplay ? 1 : 0}&rel=0`;
+  const shieldOverlay = document.getElementById("player-shield-overlay");
+  const touchShield = document.getElementById("player-touch-shield");
+  const customControls = document.getElementById("player-custom-controls");
+  shieldOverlay.classList.add("hidden");
+  touchShield.classList.add("hidden");
+  customControls.classList.add("hidden");
+
+  resetPlayerControlState(video.duration || 0);
+
+  const originParam = window.location.origin && window.location.origin !== "null"
+    ? `&origin=${encodeURIComponent(window.location.origin)}`
+    : "";
+  const targetSrc = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.id)}?autoplay=${autoplay ? 1 : 0}&controls=0&disablekb=1&fs=0&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&enablejsapi=1${originParam}`;
   if (iframe.src !== targetSrc) {
     iframe.src = targetSrc;
   }
+  startYoutubeHandshake();
   playerSection.classList.remove("hidden");
 
   // Views, Like-to-Dislike-Ratio & Originaltitel nachladen / aus Cache holen
   let details = appState.videoDetailsCache?.[video.id];
-  if (!details) {
+  const hasCompleteDetails =
+    details && typeof details.viewCount === "number" && typeof details.likeRatioPercent === "number";
+  if (!hasCompleteDetails) {
     details = await fetchVideoDetails(video);
-    appState.videoDetailsCache[video.id] = details;
-    await saveState(appState);
+    if (typeof details.viewCount === "number" || typeof details.likeRatioPercent === "number") {
+      appState.videoDetailsCache[video.id] = details;
+      await saveState(appState);
+    }
   }
 
+  const finalDateText = formatUploadDate(details.published ?? video.published);
   document.getElementById("player-original-title").textContent =
     details.originalTitle || video.originalTitle || video.title;
   document.getElementById("player-channel").textContent =
     details.channel || video.channel || "YouTube";
+  document.getElementById("player-published").textContent = finalDateText;
+  document.getElementById("player-published").classList.toggle("hidden", !finalDateText);
+  document.getElementById("player-published-dot").classList.toggle("hidden", !finalDateText);
   document.getElementById("player-views").textContent = formatViews(details.viewCount);
 
   if (typeof details.likeRatioPercent === "number") {
@@ -233,6 +269,7 @@ async function toggleLaterVideo(video) {
       originalTitle: video.originalTitle || video.title,
       channelId: video.channelId,
       channel: video.channel,
+      published: video.published ?? null,
       viewCount: video.viewCount ?? null,
     });
   }
@@ -258,16 +295,20 @@ function renderVideos(videos) {
 
     const thumbUrl = `https://i.ytimg.com/vi/${encodeURIComponent(video.id)}/hqdefault.jpg`;
     const durationText = formatDuration(video.duration);
+    const uploadDateText = formatUploadDate(video.published);
     const saved = isSavedForTomorrow(video.id);
 
     card.innerHTML = `
       <div class="thumb-wrap">
         <img src="${thumbUrl}" alt="" loading="lazy" />
         ${saved ? `<span class="later-badge">Für morgen gemerkt</span>` : ""}
-        ${durationText ? `<span class="duration-pill">${durationText}</span>` : ""}
+        <span class="duration-pill ${durationText ? "" : "hidden"}">${durationText}</span>
       </div>
       <div class="card-body">
-        <span class="card-channel">${video.channel || "YouTube"}</span>
+        <div class="card-meta-top">
+          <span class="card-channel">${video.channel || "YouTube"}</span>
+          ${uploadDateText ? `<span class="card-date">${uploadDateText}</span>` : ""}
+        </div>
         <h2 class="card-title">${video.title}</h2>
         <div class="card-actions">
           <button class="btn btn-primary pick-btn" type="button">Ansehen</button>
@@ -281,6 +322,19 @@ function renderVideos(videos) {
     card.querySelector(".pick-btn").addEventListener("click", () => handlePickVideo(video));
     card.querySelector(".later-btn").addEventListener("click", () => toggleLaterVideo(video));
     grid.appendChild(card);
+
+    if (!durationText && video.id) {
+      fetchVideoDuration(video.id).then(async (secs) => {
+        if (!secs) return;
+        video.duration = secs;
+        const pill = card.querySelector(".duration-pill");
+        if (pill) {
+          pill.textContent = formatDuration(secs);
+          pill.classList.remove("hidden");
+        }
+        await saveState(appState);
+      }).catch(() => {});
+    }
   }
 }
 
@@ -357,6 +411,9 @@ function renderQuotaSettingsSection() {
 
   const isUnlocked = windowInfo.status === "open";
   countInput.disabled = !isUnlocked;
+  document.getElementById("setting-max-minutes").disabled = !isUnlocked;
+  document.getElementById("setting-cutoff-hour").disabled = !isUnlocked;
+  document.getElementById("setting-block").disabled = !isUnlocked;
 
   statusBox.className = "quota-status-box";
   if (windowInfo.status === "locked") {
@@ -487,14 +544,183 @@ function bindEvents() {
     dialog.showModal();
   });
 
-  document.getElementById("btn-close-settings").addEventListener("click", async () => {
-    appState.settings.maxMinutes = Math.max(5, Number(document.getElementById("setting-max-minutes").value) || 60);
-    appState.settings.cutoffHour = Math.min(23, Math.max(0, Number(document.getElementById("setting-cutoff-hour").value) || 21));
-    appState.settings.block = document.getElementById("setting-block").checked;
-    await saveState(appState);
+  document.getElementById("btn-close-settings").addEventListener("click", () => {
     dialog.close();
-    updateStatsFooter();
-    updateLockAndSlateVisibility();
+  });
+
+  const ytIframe = document.getElementById("yt-player");
+  const frameWrap = document.getElementById("player-frame-wrap");
+  const touchShield = document.getElementById("player-touch-shield");
+  const shieldOverlay = document.getElementById("player-shield-overlay");
+  const shieldTitle = document.getElementById("player-shield-title");
+  const shieldSub = document.getElementById("player-shield-sub");
+  const customControls = document.getElementById("player-custom-controls");
+  const btnPlayPause = document.getElementById("ctrl-play-pause");
+  const scrubber = document.getElementById("ctrl-scrubber");
+  const timeCurEl = document.getElementById("ctrl-time-current");
+  const timeTotEl = document.getElementById("ctrl-time-total");
+  const btnMute = document.getElementById("ctrl-mute");
+  const btnFullscreen = document.getElementById("ctrl-fullscreen");
+
+  let ytDuration = 0;
+  let ytCurrentTime = 0;
+  let ytPlaying = false;
+  let ytMuted = false;
+  let isScrubbing = false;
+
+  function sendYtCommand(func, args = []) {
+    try {
+      ytIframe.contentWindow?.postMessage(
+        JSON.stringify({ event: "command", func, args }),
+        "*"
+      );
+    } catch {}
+  }
+
+  function updateScrubberUI() {
+    timeCurEl.textContent = formatDuration(Math.floor(ytCurrentTime)) || "0:00";
+    if (ytDuration > 0) {
+      timeTotEl.textContent = formatDuration(Math.floor(ytDuration)) || "0:00";
+      if (!isScrubbing) {
+        scrubber.value = String(Math.min(1000, Math.max(0, Math.round((ytCurrentTime / ytDuration) * 1000))));
+      }
+    }
+    btnPlayPause.textContent = ytPlaying ? "❚❚" : "▶";
+    btnMute.textContent = ytMuted ? "🔇" : "🔊";
+  }
+
+  window.resetPlayerControlState = (initialDuration = 0) => {
+    ytDuration = initialDuration || 0;
+    ytCurrentTime = 0;
+    ytPlaying = false;
+    isScrubbing = false;
+    scrubber.value = "0";
+    updateScrubberUI();
+  };
+
+  let handshakeTimer = null;
+  window.startYoutubeHandshake = () => {
+    if (handshakeTimer) clearInterval(handshakeTimer);
+    let attempts = 0;
+    handshakeTimer = setInterval(() => {
+      attempts++;
+      try {
+        ytIframe.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*");
+      } catch {}
+      if (attempts > 40) clearInterval(handshakeTimer);
+    }, 250);
+  };
+
+  ytIframe.addEventListener("load", () => {
+    window.startYoutubeHandshake();
+  });
+
+  window.addEventListener("message", (event) => {
+    if (!event.origin || !event.origin.includes("youtube")) return;
+    let data = event.data;
+    if (typeof data === "string") {
+      try {
+        data = JSON.parse(data);
+      } catch {
+        return;
+      }
+    }
+    if (!data || typeof data !== "object") return;
+    if (handshakeTimer && (data.event === "initialDelivery" || data.event === "infoDelivery")) {
+      clearInterval(handshakeTimer);
+      handshakeTimer = null;
+    }
+
+    const info = data.info;
+    if (!info || typeof info !== "object") return;
+
+    if (typeof info.duration === "number" && info.duration > 0) {
+      ytDuration = info.duration;
+    }
+    if (typeof info.currentTime === "number" && info.currentTime >= 0) {
+      ytCurrentTime = info.currentTime;
+    }
+    if (typeof info.muted === "boolean") {
+      ytMuted = info.muted;
+    }
+
+    if (typeof info.playerState === "number") {
+      if (info.playerState === 1) {
+        ytPlaying = true;
+        // Sobald das Video läuft, übernehmen DayCue-Schutzschirm & eigene Leiste komplett
+        touchShield.classList.remove("hidden");
+        customControls.classList.remove("hidden");
+        shieldOverlay.classList.add("hidden");
+      } else if (info.playerState === 2) {
+        ytPlaying = false;
+        touchShield.classList.remove("hidden");
+        customControls.classList.remove("hidden");
+        shieldTitle.textContent = "Video pausiert";
+        shieldSub.textContent = "Klicken zum Weiterspielen";
+        shieldOverlay.classList.remove("hidden");
+      } else if (info.playerState === 0) {
+        ytPlaying = false;
+        touchShield.classList.remove("hidden");
+        customControls.classList.remove("hidden");
+        shieldTitle.textContent = "Tagesvideo beendet";
+        shieldSub.textContent = "Noch einmal ansehen";
+        shieldOverlay.classList.remove("hidden");
+      }
+    }
+    updateScrubberUI();
+  });
+
+  function togglePlayPause() {
+    if (ytPlaying) {
+      sendYtCommand("pauseVideo");
+    } else {
+      shieldOverlay.classList.add("hidden");
+      sendYtCommand("playVideo");
+    }
+  }
+
+  touchShield.addEventListener("click", togglePlayPause);
+  btnPlayPause.addEventListener("click", togglePlayPause);
+
+  shieldOverlay.addEventListener("click", () => {
+    shieldOverlay.classList.add("hidden");
+    sendYtCommand("playVideo");
+  });
+
+  scrubber.addEventListener("input", () => {
+    isScrubbing = true;
+    if (ytDuration > 0) {
+      const previewSec = (Number(scrubber.value) / 1000) * ytDuration;
+      timeCurEl.textContent = formatDuration(Math.floor(previewSec)) || "0:00";
+    }
+  });
+
+  scrubber.addEventListener("change", () => {
+    if (ytDuration > 0) {
+      const targetSec = (Number(scrubber.value) / 1000) * ytDuration;
+      ytCurrentTime = targetSec;
+      sendYtCommand("seekTo", [targetSec, true]);
+    }
+    isScrubbing = false;
+  });
+
+  btnMute.addEventListener("click", () => {
+    if (ytMuted) {
+      sendYtCommand("unMute");
+      ytMuted = false;
+    } else {
+      sendYtCommand("mute");
+      ytMuted = true;
+    }
+    updateScrubberUI();
+  });
+
+  btnFullscreen.addEventListener("click", () => {
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    } else {
+      frameWrap.requestFullscreen?.().catch(() => {});
+    }
   });
 
   // 3-Tage-Anfrage starten
@@ -516,6 +742,9 @@ function bindEvents() {
     }
 
     const newCount = Math.min(10, Math.max(1, Number(document.getElementById("setting-count").value) || 5));
+    const newMaxMinutes = Math.min(240, Math.max(5, Number(document.getElementById("setting-max-minutes").value) || 60));
+    const newCutoffHour = Math.min(23, Math.max(0, Number(document.getElementById("setting-cutoff-hour").value) || 21));
+    const newBlock = document.getElementById("setting-block").checked;
     const newPicks = [...(appState.settings.picks || [1, 1, 1, 1, 1, 2, 1])];
     document.querySelectorAll("#weekday-grid input[data-day-idx]").forEach((inp) => {
       const idx = Number(inp.dataset.dayIdx);
@@ -523,6 +752,9 @@ function bindEvents() {
     });
 
     appState.settings.count = newCount;
+    appState.settings.maxMinutes = newMaxMinutes;
+    appState.settings.cutoffHour = newCutoffHour;
+    appState.settings.block = newBlock;
     appState.settings.picks = newPicks;
     appState.quotaUnlockRequestAt = null; // Fenster nach Speichern wieder schließen
     await saveState(appState);

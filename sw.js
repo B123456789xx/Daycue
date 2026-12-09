@@ -1,4 +1,4 @@
-const CACHE_NAME = "daycue-shell-v5";
+const CACHE_NAME = "daycue-shell-v13";
 const SHELL_ASSETS = [
   "./",
   "./index.html",
