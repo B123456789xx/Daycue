@@ -1,0 +1,245 @@
+<!doctype html>
+<html lang="de" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+    <meta name="theme-color" content="#1a1a1c" />
+    <meta name="description" content="DayCue — Bewusste tägliche Videoauswahl ohne Endlos-Feed." />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="DayCue" />
+    <title>DayCue — Dein Tagesvideo</title>
+
+    <!-- DayCue Logo als SVG-Favicon, Apple Touch Icon & PWA Manifest -->
+    <link rel="icon" type="image/png" sizes="512x512" href="./assets/icon-512.png" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
+    <link rel="manifest" href="./app.webmanifest" />
+    <link rel="stylesheet" href="./app.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <img src="./assets/icon-192.png" alt="" width="38" height="38" />
+        </div>
+        <div>
+          <span class="brand-title">DayCue</span>
+          <span class="brand-date" id="today-label"></span>
+        </div>
+      </div>
+
+      <div class="topbar-actions">
+        <button id="btn-install" class="btn btn-ghost hidden" type="button" title="Als App auf Handy oder Mac installieren">
+          App installieren
+        </button>
+        <button id="btn-theme" class="btn btn-ghost" type="button" title="Farbschema wechseln">
+          Theme
+        </button>
+        <button id="btn-settings" class="btn btn-secondary" type="button">
+          Einstellungen (<span id="channel-count">52</span>)
+        </button>
+      </div>
+    </header>
+
+    <main class="container">
+      <!-- Status / Hinweisbanner -->
+      <section id="status-banner" class="status-banner hidden"></section>
+
+      <!-- Aktives Tagesvideo: Cleane abgerundete Seamless-Box -->
+      <section id="player-section" class="player-seamless-box hidden" aria-label="Gewähltes Video">
+        <div class="player-frame-wrap">
+          <iframe
+            id="yt-player"
+            title="DayCue Videoplayer"
+            src=""
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            allowfullscreen
+          ></iframe>
+        </div>
+
+        <div class="player-meta-seamless">
+          <div class="player-meta-top">
+            <div class="player-title-group">
+              <h1 id="player-original-title" class="player-original-title"></h1>
+              <div class="player-subline">
+                <span id="player-channel" class="meta-channel"></span>
+                <span class="meta-dot">•</span>
+                <span id="player-views" class="meta-views">Aufrufe werden geladen …</span>
+              </div>
+            </div>
+
+            <div class="ratio-card" id="ratio-card">
+              <div class="ratio-header">
+                <span class="ratio-label">Like-to-Dislike</span>
+                <span id="player-ratio-value" class="ratio-value">–</span>
+              </div>
+              <div class="ratio-bar-track" aria-hidden="true">
+                <div id="player-ratio-fill" class="ratio-bar-fill" style="width: 100%"></div>
+              </div>
+              <div id="player-ratio-counts" class="ratio-counts">Wird ermittelt …</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tagessperre -->
+      <section id="lock-section" class="lock-card hidden">
+        <div class="lock-icon">
+          <img src="./assets/daycue-logo.png" alt="DayCue Logo" width="68" height="68" />
+        </div>
+        <h2>Bis morgen bei DayCue</h2>
+        <p id="lock-reason">Dein Tageskontingent ist für heute aufgebraucht.</p>
+      </section>
+
+      <!-- Tägliche Auswahl -->
+      <section id="slate-section" class="slate-section">
+        <div class="slate-header">
+          <div>
+            <h1>Deine Auswahl für heute</h1>
+            <p class="subtitle">
+              Wähle ein Video für heute oder merke dir einen Favoriten für morgen.
+            </p>
+          </div>
+          <button id="btn-refresh-slate" class="btn btn-secondary" type="button">
+            Neu mischen (1× übrig)
+          </button>
+        </div>
+
+        <div id="loading-state" class="loading-state">Lade aktuelle Videos deiner Kanäle …</div>
+        <div id="video-grid" class="video-grid"></div>
+      </section>
+    </main>
+
+    <!-- Schlichte Statistik & Streak-Anzeige unten -->
+    <footer class="stats-footer" aria-label="Statistik und Streak">
+      <div class="stats-footer-inner">
+        <div class="stat-pill">
+          <span class="stat-dot"></span>
+          <span id="stat-streak">14 Tage im Fokus</span>
+        </div>
+        <div class="stat-divider"></div>
+        <div class="stat-pill">
+          <span class="stat-label">Heute:</span>
+          <strong id="stat-today">0 / 1</strong>
+        </div>
+        <div class="stat-divider"></div>
+        <div class="stat-pill">
+          <span class="stat-label">Gesehen:</span>
+          <strong id="stat-watched">3</strong>
+        </div>
+        <div class="stat-divider"></div>
+        <div class="stat-pill">
+          <span class="stat-label">Für morgen:</span>
+          <strong id="stat-later">0</strong>
+        </div>
+      </div>
+    </footer>
+
+    <!-- Einstellungs-Modal -->
+    <dialog id="settings-dialog" class="modal">
+      <div class="modal-inner">
+        <div class="modal-header">
+          <h2>Einstellungen</h2>
+          <button id="btn-close-settings" class="btn btn-ghost" type="button" aria-label="Schließen">✕</button>
+        </div>
+
+        <!-- 1. Tages- & Wochentags-Kontingent mit 3-Tage-Schutz -->
+        <section class="settings-block">
+          <div class="settings-block-head">
+            <div>
+              <h3>Tages- & Wochentags-Kontingent</h3>
+              <p class="modal-hint">
+                Änderungen an Vorschlägen & Videos pro Wochentag werden erst <strong>nach 3 Tagen (am 4. Tag)</strong> für ein <strong>24h-Fenster</strong> freigeschaltet.
+              </p>
+            </div>
+            <button id="btn-request-quota-unlock" class="btn btn-secondary" type="button">
+              Änderung anfragen
+            </button>
+          </div>
+
+          <div id="quota-lock-banner" class="quota-status-box"></div>
+
+          <div class="quota-controls">
+            <label class="field-label">
+              <span>Vorschläge im Feed pro Tag</span>
+              <input id="setting-count" type="number" min="1" max="10" value="5" disabled />
+            </label>
+            <label class="field-label">
+              <span>Max. Videolänge (Minuten)</span>
+              <input id="setting-max-minutes" type="number" min="5" max="240" value="60" />
+            </label>
+            <label class="field-label">
+              <span>Sperrzeit ab (Uhr)</span>
+              <input id="setting-cutoff-hour" type="number" min="0" max="23" value="21" />
+            </label>
+          </div>
+
+          <div class="weekday-grid-wrap">
+            <span class="weekday-caption">Erlaubte Videos pro Wochentag:</span>
+            <div id="weekday-grid" class="weekday-grid"></div>
+          </div>
+
+          <div class="quota-actions-row">
+            <label class="checkbox-label">
+              <input id="setting-block" type="checkbox" checked />
+              Tagessperre nach Kontingent aktiv
+            </label>
+            <button id="btn-save-quota" class="btn btn-primary hidden" type="button">
+              Kontingent speichern
+            </button>
+          </div>
+        </section>
+
+        <!-- 2. Kanal-Prioritäten & Verwaltung -->
+        <section class="settings-block">
+          <div class="settings-block-head">
+            <div>
+              <h3>Kanal-Prioritäten (<span id="modal-channel-count">52</span>)</h3>
+              <p class="modal-hint">
+                Steuere mit <em>Oft</em>, <em>Normal</em>, <em>Selten</em> oder <em>Aus</em>, wie häufig ein Kanal vorgeschlagen wird.
+              </p>
+            </div>
+          </div>
+
+          <form id="add-channel-form" class="add-channel-form">
+            <input
+              id="new-channel-input"
+              type="text"
+              placeholder="YouTube @Name, Link oder Channel-ID (UC...)"
+              required
+            />
+            <button id="btn-add-channel" class="btn btn-primary" type="submit">Kanal hinzufügen</button>
+          </form>
+          <p id="channel-feedback" class="feedback-line hidden"></p>
+
+          <input
+            id="channel-search"
+            class="search-input"
+            type="search"
+            placeholder="Gespeicherte Kanäle durchsuchen …"
+          />
+
+          <ul id="channel-list" class="channel-list"></ul>
+        </section>
+
+        <!-- 3. App-Installation & Backup -->
+        <section class="settings-block settings-block-last">
+          <h3>App & Backup</h3>
+          <p id="install-guide-text" class="modal-hint">
+            Auf Mac (Safari: <em>Ablage → Zum Dock hinzufügen</em>) oder iPhone/Android (<em>Teilen → Zum Home-Bildschirm</em>) lässt sich DayCue als echte App installieren.
+          </p>
+          <div class="backup-row">
+            <button id="btn-export-json" class="btn btn-secondary" type="button">Backup exportieren (.json)</button>
+            <label class="btn btn-secondary file-btn">
+              Backup importieren
+              <input id="input-import-json" type="file" accept="application/json" hidden />
+            </label>
+          </div>
+        </section>
+      </div>
+    </dialog>
+
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
