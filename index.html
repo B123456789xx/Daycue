@@ -137,7 +137,25 @@
           </button>
         </div>
 
-        <div id="loading-state" class="loading-state">Lade aktuelle Videos deiner Kanäle …</div>
+        <div id="loading-state" class="loading-state" aria-live="polite">
+          <div class="moon-loader-wrap" aria-hidden="true">
+            <svg class="moon-loader-svg" viewBox="0 0 120 120" width="84" height="84" fill="none">
+              <!-- Schlichter Sichelmond in Schwarz-Weiß -->
+              <path
+                class="moon-crescent"
+                d="M74.5 22.5A37 37 0 1 0 97.5 82.2A31 31 0 1 1 74.5 22.5Z"
+                fill="currentColor"
+              />
+              <!-- Vier-zackige Funkelsterne rund um den Mond -->
+              <path class="moon-star s1" d="M27 48 C27.6 51.4 28.6 52.4 32 53 C28.6 53.6 27.6 54.6 27 58 C26.4 54.6 25.4 53.6 22 53 C25.4 52.4 26.4 51.4 27 48 Z" fill="currentColor" />
+              <path class="moon-star s2" d="M31 79 C31.7 82.8 32.8 83.9 36.6 84.6 C32.8 85.3 31.7 86.4 31 90.2 C30.3 86.4 29.2 85.3 25.4 84.6 C29.2 83.9 30.3 82.8 31 79 Z" fill="currentColor" />
+              <path class="moon-star s3" d="M84 26 C84.5 28.7 85.3 29.5 88 30 C85.3 30.5 84.5 31.3 84 34 C83.5 31.3 82.7 30.5 80 30 C82.7 29.5 83.5 28.7 84 26 Z" fill="currentColor" />
+              <path class="moon-star s4" d="M95 45 C95.8 49.2 96.9 50.3 101.1 51.1 C96.9 51.9 95.8 53 95 57.2 C94.2 53 93.1 51.9 88.9 51.1 C93.1 50.3 94.2 49.2 95 45 Z" fill="currentColor" />
+              <path class="moon-star s5" d="M89 69 C89.5 71.6 90.2 72.3 92.8 72.8 C90.2 73.3 89.5 74 89 76.6 C88.5 74 87.8 73.3 85.2 72.8 C87.8 72.3 88.5 71.6 89 69 Z" fill="currentColor" />
+            </svg>
+          </div>
+          <span class="moon-loader-text">Lade Videos</span>
+        </div>
         <div id="video-grid" class="video-grid"></div>
       </section>
     </main>

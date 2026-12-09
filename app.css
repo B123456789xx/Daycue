@@ -485,12 +485,78 @@ body {
 }
 
 .loading-state {
-  padding: 44px 20px;
+  padding: 56px 24px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
   text-align: center;
-  color: var(--text-muted);
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: 20px;
+  color: var(--text);
+}
+
+.moon-loader-wrap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.moon-loader-svg {
+  color: var(--text);
+  overflow: visible;
+}
+
+.moon-crescent {
+  opacity: 0.94;
+}
+
+.moon-star {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: moonStarTwinkle 2.4s ease-in-out infinite;
+}
+
+.moon-star.s1 {
+  animation-delay: 0s;
+}
+
+.moon-star.s2 {
+  animation-delay: 0.55s;
+}
+
+.moon-star.s3 {
+  animation-delay: 1.05s;
+}
+
+.moon-star.s4 {
+  animation-delay: 1.55s;
+}
+
+.moon-star.s5 {
+  animation-delay: 2.0s;
+}
+
+@keyframes moonStarTwinkle {
+  0%, 100% {
+    opacity: 0.18;
+    transform: scale(0.76);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+}
+
+.moon-loader-text {
+  font-family: "Outfit", "Geist", sans-serif;
+  font-size: 0.96rem;
+  font-weight: 400;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  opacity: 0.88;
 }
 
 .video-grid {
