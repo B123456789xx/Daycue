@@ -1,6 +1,6 @@
 // app.js — Hauptsteuerung für DayCue
 
-import { fetchFeed, fetchVideoDetails, fetchVideoDuration, loadChannel } from "./youtube-feed.js";
+import { fetchVideoDetails, fetchVideoDuration, fetchVideoStats, loadChannel, loadFeeds } from "./youtube-feed.js";
 import {
   buildSlateKey,
   getQuotaWindowStatus,
@@ -8,22 +8,43 @@ import {
   pickDailyVideos,
   PRIORITY_OPTIONS,
   priorityIdToLevel,
+  sanitizeChannels,
   WEEKDAY_DISPLAY_ORDER,
   WEEKDAY_LABELS,
 } from "./selection.js";
 import {
   getDailyQuota,
   getRemainingReshuffles,
+  getStreak,
+  getTodayPicks,
   getTodayString,
+  hasRelapsedToday,
   isDayLocked,
   loadState,
-  recordFocusDay,
+  normalizeLater,
+  reportRelapse,
   saveState,
 } from "./day-store.js";
 
 let appState = null;
 let deferredInstallPrompt = null;
 let channelSearchQuery = "";
+let slateJob = null;
+let bannerKind = null;
+const startDay = getTodayString();
+
+const $ = (id) => document.getElementById(id);
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Formatierung
+// ---------------------------------------------------------------------------------------------
 
 function formatDuration(seconds) {
   if (!seconds || typeof seconds !== "number") return "";
@@ -45,11 +66,7 @@ function formatUploadDate(ts) {
   if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return "";
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleDateString("de-DE", {
-    day: "numeric",
-    month: "short",
-    year: "numeric",
-  });
+  return d.toLocaleDateString("de-DE", { day: "numeric", month: "short", year: "numeric" });
 }
 
 function formatCompactCount(num) {
@@ -57,8 +74,19 @@ function formatCompactCount(num) {
   return new Intl.NumberFormat("de-DE", { notation: "compact", maximumFractionDigits: 1 }).format(num);
 }
 
+// Kurze Zahlen für die Vorschaukarten: 950, 4,5 Tsd., 120 Tsd., 1,2 Mio.
+function formatShortCount(num) {
+  if (typeof num !== "number" || !Number.isFinite(num) || num < 0) return null;
+  const nf = (value, digits) => new Intl.NumberFormat("de-DE", { maximumFractionDigits: digits }).format(value);
+  if (num < 1000) return nf(num, 0);
+  if (num < 999500) return `${nf(num / 1000, num < 10000 ? 1 : 0)} Tsd.`;
+  if (num < 999500000) return `${nf(num / 1e6, num < 1e7 ? 1 : 0)} Mio.`;
+  return `${nf(num / 1e9, 1)} Mrd.`;
+}
+
 function formatDateHeading() {
   return new Date().toLocaleDateString("de-DE", {
+    timeZone: "Europe/Berlin",
     weekday: "long",
     day: "numeric",
     month: "long",
@@ -67,6 +95,7 @@ function formatDateHeading() {
 
 function formatDateTime(ts) {
   return new Date(ts).toLocaleString("de-DE", {
+    timeZone: "Europe/Berlin",
     weekday: "short",
     day: "2-digit",
     month: "2-digit",
@@ -85,99 +114,183 @@ function formatRemainingDuration(ms) {
   return `${minutes} Min.`;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Oberfläche: Theme, Banner, Statistik
+// ---------------------------------------------------------------------------------------------
+
 function applyTheme(theme) {
-  const resolved = theme || "dark";
+  const resolved = theme === "light" ? "light" : "dark";
   document.documentElement.setAttribute("data-theme", resolved);
   const metaTheme = document.querySelector('meta[name="theme-color"]');
-  if (metaTheme) metaTheme.setAttribute("content", resolved === "dark" ? "#1a1a1c" : "#ffffff");
+  if (metaTheme) metaTheme.setAttribute("content", resolved === "dark" ? "#111112" : "#f5f5f7");
+  try {
+    localStorage.setItem("daycue-theme", resolved); // wird vor dem ersten Rendern gelesen (kein Aufblitzen)
+  } catch {}
 }
 
-function showBanner(msg) {
-  const el = document.getElementById("status-banner");
-  if (!msg) {
-    el.classList.add("hidden");
-    el.textContent = "";
-    return;
-  }
-  el.textContent = msg;
-  el.classList.remove("hidden");
+function showBanner(msg, kind = "info") {
+  const box = $("status-banner");
+  if (!msg) return clearBanner();
+  bannerKind = kind;
+  box.textContent = msg;
+  box.classList.remove("hidden");
+}
+
+function clearBanner(kind) {
+  if (kind && bannerKind !== kind) return;
+  bannerKind = null;
+  const box = $("status-banner");
+  box.textContent = "";
+  box.classList.add("hidden");
 }
 
 function updateStatsFooter() {
-  const today = getTodayString();
-  const todayPicks =
-    appState.picks && appState.picks.day === today && Array.isArray(appState.picks.videos)
-      ? appState.picks.videos.length
-      : 0;
+  const picks = getTodayPicks(appState).length;
   const quota = getDailyQuota(appState.settings);
-  const streak = Number(appState.stats?.streak) || 1;
-  const watchedTotal = appState.watchedIds.length;
-  const laterTotal = appState.later.length;
+  const streak = getStreak(appState);
 
-  document.getElementById("stat-streak").textContent = `${streak} ${streak === 1 ? "Tag" : "Tage"} im Fokus`;
-  document.getElementById("stat-today").textContent = `${todayPicks} / ${quota}`;
-  document.getElementById("stat-watched").textContent = String(watchedTotal);
-  document.getElementById("stat-later").textContent = String(laterTotal);
-  document.getElementById("channel-count").textContent = String(appState.settings.channels.length);
+  $("stat-streak").textContent = `${streak} ${streak === 1 ? "Tag" : "Tage"} im Fokus`;
+  $("stat-today").textContent = `${picks} / ${quota}`;
+  $("stat-watched").textContent = String(appState.watchedIds.length);
+  $("stat-later").textContent = String(appState.later.length);
+  $("channel-count").textContent = String(appState.settings.channels.length);
+
+  const relapse = $("btn-relapse");
+  const done = hasRelapsedToday(appState);
+  relapse.disabled = done;
+  relapse.textContent = done ? "Rückfall notiert" : "Doch YouTube geschaut";
 }
 
 function updateReshuffleButton() {
-  const btn = document.getElementById("btn-refresh-slate");
+  const btn = $("btn-refresh-slate");
   const remaining = getRemainingReshuffles(appState);
-  btn.disabled = remaining <= 0;
-  btn.textContent = remaining > 0 ? `Neu mischen (${remaining}× übrig)` : "Neu mischen (0× übrig)";
+  btn.disabled = remaining <= 0 || Boolean(slateJob);
+  btn.textContent = `Neu mischen (${remaining}× übrig)`;
 }
 
-async function ensureTodaySlate(forceRefresh = false) {
-  const today = getTodayString();
-  const channels = appState.settings.channels;
-  const currentKey = buildSlateKey(appState.settings, channels);
+// ---------------------------------------------------------------------------------------------
+// Tagesauswahl
+// ---------------------------------------------------------------------------------------------
 
-  if (
-    !forceRefresh &&
-    appState.slate &&
-    appState.slate.day === today &&
-    appState.slate.key === currentKey &&
-    Array.isArray(appState.slate.videos) &&
-    appState.slate.videos.length > 0
-  ) {
-    return appState.slate.videos;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const durationJobs = new Map();
+const statsTried = new Set();
+const DURATION_BUDGET_MS = 4000; // so lange wartet die Auswahl höchstens auf unbekannte Videolängen
+let durationActive = 0;
+const durationWaiters = [];
+let saveTimer = null;
+
+// Spätere Änderungen (Längen, Likes) gesammelt speichern
+function scheduleSave() {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => void saveState(appState), 1200);
+}
+
+async function withDurationSlot(task) {
+  if (durationActive >= 3) await new Promise((resolve) => durationWaiters.push(resolve));
+  durationActive += 1;
+  try {
+    return await task();
+  } finally {
+    durationActive -= 1;
+    durationWaiters.shift()?.();
   }
+}
 
-  const loadingEl = document.getElementById("loading-state");
+const durationOf = (video) => (typeof video?.duration === "number" ? video.duration : appState.durations[video?.id]);
+
+// Trägt neue Daten in die gespeicherte Auswahl ein und aktualisiert die Karte, falls sie schon sichtbar ist.
+function updateSlateVideo(id, patch) {
+  for (const video of appState.slate?.videos ?? []) {
+    if (video.id === id) Object.assign(video, patch);
+  }
+  refreshCard(id);
+  scheduleSave();
+}
+
+// Jedes Video wird pro Sitzung nur einmal nach seiner Länge gefragt.
+function ensureDuration(id) {
+  const known = appState.durations[id];
+  if (typeof known === "number") return Promise.resolve(known);
+  if (!durationJobs.has(id)) {
+    durationJobs.set(
+      id,
+      withDurationSlot(() => fetchVideoDuration(id)).then((seconds) => {
+        if (!seconds) return null;
+        appState.durations[id] = seconds;
+        updateSlateVideo(id, { duration: seconds });
+        return seconds;
+      })
+    );
+  }
+  return durationJobs.get(id);
+}
+
+// Wartet höchstens bis zur Frist auf die Längen. Was dann noch fehlt, wird im Hintergrund weitergeladen
+// und erscheint auf der Karte, sobald es da ist.
+async function resolveDurations(videos, deadline) {
+  const jobs = Promise.all(videos.map((video) => ensureDuration(video.id)));
+  await Promise.race([jobs, sleep(Math.max(0, deadline - Date.now()))]);
+}
+
+async function buildSlate(force, today, key) {
+  const loadingEl = $("loading-state");
   loadingEl.classList.remove("hidden");
-  document.getElementById("video-grid").innerHTML = "";
+  if (!force) $("video-grid").replaceChildren();
+  updateReshuffleButton();
 
   try {
-    const excludeIds = forceRefresh && Array.isArray(appState.slate?.videos)
-      ? appState.slate.videos.map((v) => v.id)
-      : [];
+    const settings = appState.settings;
+    const channels = settings.channels;
+    const hasActive = channels.some((c) => Number(c.level) > 0);
+    const hasLater = appState.later.some((v) => (v.addedDay ?? "") < today);
+    if (!hasActive && !hasLater) return [];
 
-    const candidates = await fetchFeed(channels);
-    const { videos, consumedLaterIds } = pickDailyVideos({
-      candidates,
-      channels,
-      settings: appState.settings,
-      watchedIds: appState.watchedIds,
-      shownIds: appState.shownIds,
-      laterVideos: appState.later,
-      excludeIds,
+    const feedCache = appState.feedCache?.day === today ? appState.feedCache : { day: today, channels: {} };
+    appState.feedCache = feedCache;
+    const { videos: candidates } = await loadFeeds(channels, {
+      cache: feedCache.channels,
+      wantVideos: settings.count * 4,
+      wantChannels: settings.count + 3,
     });
 
-    if (consumedLaterIds.length > 0) {
-      const consumedSet = new Set(consumedLaterIds);
-      appState.later = appState.later.filter((v) => !consumedSet.has(v.id));
+    // Beim Neu-Mischen bleiben die bisherigen Vorschläge draußen.
+    const excluded = new Set(force && Array.isArray(appState.slate?.videos) ? appState.slate.videos.filter((v) => !v.later).map((v) => v.id) : []);
+    const limit = settings.maxMinutes > 0 ? settings.maxMinutes * 60 : 0;
+    const deadline = Date.now() + DURATION_BUDGET_MS;
+
+    let result = { videos: [], laterShownIds: [] };
+    for (let round = 0; round < 4; round += 1) {
+      result = pickDailyVideos({
+        candidates,
+        channels,
+        settings,
+        watchedIds: appState.watchedIds,
+        shownIds: appState.shownIds,
+        laterVideos: appState.later,
+        excludeIds: [...excluded],
+        durations: appState.durations,
+        today,
+      });
+      await resolveDurations(result.videos.filter((v) => !v.later), deadline);
+      const tooLong = result.videos.filter((v) => limit && durationOf(v) > limit && !v.later);
+      if (!tooLong.length) break;
+      tooLong.forEach((v) => excluded.add(v.id));
     }
 
-    const newShown = new Set(appState.shownIds);
-    for (const v of videos) newShown.add(v.id);
+    const videos = result.videos
+      .filter((v) => v.later || !(limit && durationOf(v) > limit))
+      .map((v) => ({ ...v, duration: durationOf(v) }));
 
-    appState.slate = {
-      day: today,
-      key: currentKey,
-      videos,
-    };
-    appState.shownIds = Array.from(newShown);
+    if (force) {
+      appState.reshuffles = {
+        day: today,
+        count: (appState.reshuffles?.day === today ? Number(appState.reshuffles.count) || 0 : 0) + 1,
+      };
+    }
+    appState.slate = { day: today, key, videos };
+    appState.shownIds = Array.from(new Set([...appState.shownIds, ...videos.filter((v) => !v.later).map((v) => v.id)])).slice(-5000);
+    appState.later = appState.later.map((item) => (result.laterShownIds.includes(item.id) ? { ...item, lastShown: today } : item));
     await saveState(appState);
     updateStatsFooter();
     return videos;
@@ -186,83 +299,163 @@ async function ensureTodaySlate(forceRefresh = false) {
   }
 }
 
-async function renderPlayer(video, autoplay = true) {
-  const playerSection = document.getElementById("player-section");
-  const iframe = document.getElementById("yt-player");
-
-  const initialDateText = formatUploadDate(video.published);
-  document.getElementById("player-original-title").textContent = video.originalTitle || video.title;
-  document.getElementById("player-channel").textContent = video.channel || "YouTube";
-  document.getElementById("player-published").textContent = initialDateText;
-  document.getElementById("player-published").classList.toggle("hidden", !initialDateText);
-  document.getElementById("player-published-dot").classList.toggle("hidden", !initialDateText);
-  document.getElementById("player-views").textContent = formatViews(video.viewCount);
-  document.getElementById("player-ratio-value").textContent = "–";
-  document.getElementById("player-ratio-counts").textContent = "Wird ermittelt …";
-  document.getElementById("player-ratio-fill").style.width = "100%";
-
-  const shieldOverlay = document.getElementById("player-shield-overlay");
-  const touchShield = document.getElementById("player-touch-shield");
-  const customControls = document.getElementById("player-custom-controls");
-  shieldOverlay.classList.add("hidden");
-  touchShield.classList.add("hidden");
-  customControls.classList.add("hidden");
-
-  resetPlayerControlState(video.duration || 0);
-
-  const originParam = window.location.origin && window.location.origin !== "null"
-    ? `&origin=${encodeURIComponent(window.location.origin)}`
-    : "";
-  const targetSrc = `https://www.youtube-nocookie.com/embed/${encodeURIComponent(video.id)}?autoplay=${autoplay ? 1 : 0}&controls=0&disablekb=1&fs=0&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&enablejsapi=1${originParam}`;
-  if (iframe.src !== targetSrc) {
-    iframe.src = targetSrc;
+async function ensureTodaySlate(force = false) {
+  const today = getTodayString();
+  const key = buildSlateKey(appState.settings);
+  const cached = appState.slate;
+  if (!force && cached && cached.day === today && cached.key === key && Array.isArray(cached.videos) && cached.videos.length > 0) {
+    return cached.videos;
   }
-  startYoutubeHandshake();
-  playerSection.classList.remove("hidden");
+  if (!slateJob) {
+    slateJob = buildSlate(force, today, key).finally(() => {
+      slateJob = null;
+      updateReshuffleButton();
+    });
+  }
+  return slateJob;
+}
 
-  // Views, Like-to-Dislike-Ratio & Originaltitel nachladen / aus Cache holen
-  let details = appState.videoDetailsCache?.[video.id];
-  const hasCompleteDetails =
-    details && typeof details.viewCount === "number" && typeof details.likeRatioPercent === "number";
-  if (!hasCompleteDetails) {
-    details = await fetchVideoDetails(video);
-    if (typeof details.viewCount === "number" || typeof details.likeRatioPercent === "number") {
-      appState.videoDetailsCache[video.id] = details;
-      await saveState(appState);
+const SVG_NS = "http://www.w3.org/2000/svg";
+const ICON_THUMB_UP = "M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3";
+const ICON_THUMB_DOWN = "M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h2.67A2.31 2.31 0 0 1 22 4v7a2.31 2.31 0 0 1-2.33 2H17";
+
+function createStat(text, title, iconPath) {
+  const item = el("span", "card-stat");
+  item.title = title;
+  if (iconPath) {
+    const svg = document.createElementNS(SVG_NS, "svg");
+    svg.setAttribute("viewBox", "0 0 24 24");
+    svg.setAttribute("aria-hidden", "true");
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", iconPath);
+    svg.append(path);
+    item.append(svg);
+  }
+  item.append(document.createTextNode(text));
+  return item;
+}
+
+// Aufrufe, Likes und Dislikes unter dem Titel. Was noch nicht geladen ist, fehlt einfach und erscheint später.
+function buildCardStats(video) {
+  const nodes = [];
+  const views = formatShortCount(video.viewCount);
+  const likes = formatShortCount(video.likes);
+  const dislikes = formatShortCount(video.dislikes);
+  if (views !== null) nodes.push(createStat(`${views} Aufrufe`, "Aufrufe"));
+  if (likes !== null) nodes.push(createStat(likes, "Likes", ICON_THUMB_UP));
+  if (dislikes !== null) nodes.push(createStat(dislikes, "Dislikes", ICON_THUMB_DOWN));
+  return nodes;
+}
+
+// Füllt Längen-Pille und Statistikzeile einer Karte (beim Erstellen und wenn später Daten eintreffen).
+function renderCardDetails(card, video) {
+  const thumb = card.querySelector(".thumb-wrap");
+  const seconds = durationOf(video);
+  const text = formatDuration(seconds);
+  let pill = thumb.querySelector(".duration-pill");
+  if (text) {
+    if (!pill) {
+      pill = el("span", "duration-pill");
+      thumb.append(pill);
     }
+    pill.textContent = text;
   }
+  card.querySelector(".card-stats").replaceChildren(...buildCardStats(video));
+}
 
-  const finalDateText = formatUploadDate(details.published ?? video.published);
-  document.getElementById("player-original-title").textContent =
-    details.originalTitle || video.originalTitle || video.title;
-  document.getElementById("player-channel").textContent =
-    details.channel || video.channel || "YouTube";
-  document.getElementById("player-published").textContent = finalDateText;
-  document.getElementById("player-published").classList.toggle("hidden", !finalDateText);
-  document.getElementById("player-published-dot").classList.toggle("hidden", !finalDateText);
-  document.getElementById("player-views").textContent = formatViews(details.viewCount);
-
-  if (typeof details.likeRatioPercent === "number") {
-    document.getElementById("player-ratio-value").textContent =
-      `${details.likeRatioPercent.toLocaleString("de-DE")} % Likes (${details.ratioText})`;
-    document.getElementById("player-ratio-fill").style.width = `${Math.max(4, Math.min(100, details.likeRatioPercent))}%`;
-    document.getElementById("player-ratio-counts").textContent =
-      `${formatCompactCount(details.likes)} Likes · ${formatCompactCount(details.dislikes)} Dislikes`;
-  } else {
-    document.getElementById("player-ratio-value").textContent = "Keine Daten";
-    document.getElementById("player-ratio-counts").textContent = "Bewertungen nicht öffentlich";
+function refreshCard(id) {
+  const video = appState.slate?.videos?.find((v) => v.id === id);
+  if (!video) return;
+  for (const card of document.querySelectorAll("#video-grid .video-card")) {
+    if (card.dataset.videoId === id) renderCardDetails(card, video);
   }
 }
 
-function isSavedForTomorrow(videoId) {
-  return appState.later.some((v) => v.id === videoId);
+function createVideoCard(video) {
+  const saved = appState.later.some((v) => v.id === video.id);
+  const card = el("article", "video-card");
+  card.dataset.videoId = video.id;
+
+  const thumb = el("div", "thumb-wrap");
+  const img = document.createElement("img");
+  img.src = `https://i.ytimg.com/vi/${encodeURIComponent(video.id)}/hqdefault.jpg`;
+  img.alt = "";
+  img.loading = "lazy";
+  img.addEventListener("error", () => img.classList.add("hidden"));
+  thumb.append(img);
+  if (video.later) thumb.append(el("span", "later-badge", "Von deiner Merkliste"));
+  else if (saved) thumb.append(el("span", "later-badge", "Für morgen gemerkt"));
+
+  const body = el("div", "card-body");
+  const meta = el("div", "card-meta-top");
+  meta.append(el("span", "card-channel", video.channel || "YouTube"));
+  const dateText = formatUploadDate(video.published);
+  if (dateText) meta.append(el("span", "card-date", dateText));
+
+  const actions = el("div", "card-actions");
+  const pick = el("button", "btn btn-primary pick-btn", "Ansehen");
+  pick.type = "button";
+  pick.addEventListener("click", () => handlePickVideo(video));
+  actions.append(pick);
+  if (!video.later) {
+    const later = el("button", `btn btn-secondary later-btn${saved ? " is-saved" : ""}`, saved ? "Gemerkt ✓" : "Für morgen");
+    later.type = "button";
+    later.title = "Für morgen merken";
+    later.addEventListener("click", () => toggleLaterVideo(video));
+    actions.append(later);
+  }
+
+  body.append(meta, el("h2", "card-title", video.title), el("div", "card-stats"), actions);
+  card.append(thumb, body);
+  renderCardDetails(card, video);
+  return card;
+}
+
+// Holt fehlende Likes/Dislikes und Videolängen im Hintergrund nach. Jede Karte füllt sich, sobald ihre Daten da sind.
+function enrichCards(videos) {
+  for (const video of videos) {
+    if (!video?.id) continue;
+    if (typeof video.likes !== "number" && !statsTried.has(video.id)) {
+      statsTried.add(video.id);
+      void fetchVideoStats(video.id).then((stats) => {
+        if (!stats) return;
+        const patch = { likes: stats.likes, dislikes: stats.dislikes };
+        if (typeof video.viewCount !== "number" && stats.viewCount) patch.viewCount = stats.viewCount;
+        Object.assign(video, patch);
+        updateSlateVideo(video.id, patch);
+      });
+    }
+    void ensureDuration(video.id);
+  }
+}
+
+function renderVideos(videos = appState.slate?.videos ?? []) {
+  const grid = $("video-grid");
+  const pickedIds = new Set(getTodayPicks(appState).map((v) => v.id));
+  const open = videos.filter((v) => !pickedIds.has(v.id));
+  grid.replaceChildren(...open.map(createVideoCard));
+  enrichCards(open);
+  if (open.length) {
+    clearBanner("slate");
+  } else if (!pickedIds.size) {
+    const hasActive = appState.settings.channels.some((c) => Number(c.level) > 0);
+    showBanner(
+      hasActive
+        ? "Aktuell wurden keine passenden neuen Videos für deine Filter gefunden."
+        : "Es ist kein Kanal aktiv. Füge in den Einstellungen Kanäle hinzu oder stelle ihre Priorität höher.",
+      "slate"
+    );
+  }
 }
 
 async function toggleLaterVideo(video) {
-  const exists = isSavedForTomorrow(video.id);
-  if (exists) {
+  if (appState.later.some((v) => v.id === video.id)) {
     appState.later = appState.later.filter((v) => v.id !== video.id);
   } else {
+    if (appState.later.length >= 50) {
+      showBanner("Deine Merkliste ist voll (50). Entferne zuerst ein Video.", "slate");
+      return;
+    }
     appState.later.push({
       id: video.id,
       title: video.title,
@@ -271,149 +464,338 @@ async function toggleLaterVideo(video) {
       channel: video.channel,
       published: video.published ?? null,
       viewCount: video.viewCount ?? null,
+      duration: video.duration,
+      addedDay: getTodayString(), // erscheint frühestens morgen in der Auswahl
     });
   }
   await saveState(appState);
   updateStatsFooter();
-  if (Array.isArray(appState.slate?.videos)) {
-    renderVideos(appState.slate.videos);
-  }
+  renderVideos();
 }
 
-function renderVideos(videos) {
-  const grid = document.getElementById("video-grid");
-  grid.innerHTML = "";
+// ---------------------------------------------------------------------------------------------
+// Videowahl, Tageskontingent & Sperre
+// ---------------------------------------------------------------------------------------------
 
-  if (!videos || videos.length === 0) {
-    showBanner("Aktuell wurden keine passenden neuen Videos für deine Filter gefunden.");
+function handlePickVideo(video) {
+  const lock = isDayLocked(appState);
+  const picks = getTodayPicks(appState);
+  if (lock.locked) {
+    updateLockAndSlateVisibility();
     return;
   }
+  if (picks.some((v) => v.id === video.id)) return;
 
-  for (const video of videos) {
-    const card = document.createElement("article");
-    card.className = "video-card";
-
-    const thumbUrl = `https://i.ytimg.com/vi/${encodeURIComponent(video.id)}/hqdefault.jpg`;
-    const durationText = formatDuration(video.duration);
-    const uploadDateText = formatUploadDate(video.published);
-    const saved = isSavedForTomorrow(video.id);
-
-    card.innerHTML = `
-      <div class="thumb-wrap">
-        <img src="${thumbUrl}" alt="" loading="lazy" />
-        ${saved ? `<span class="later-badge">Für morgen gemerkt</span>` : ""}
-        <span class="duration-pill ${durationText ? "" : "hidden"}">${durationText}</span>
-      </div>
-      <div class="card-body">
-        <div class="card-meta-top">
-          <span class="card-channel">${video.channel || "YouTube"}</span>
-          ${uploadDateText ? `<span class="card-date">${uploadDateText}</span>` : ""}
-        </div>
-        <h2 class="card-title">${video.title}</h2>
-        <div class="card-actions">
-          <button class="btn btn-primary pick-btn" type="button">Ansehen</button>
-          <button class="btn btn-secondary later-btn ${saved ? "is-saved" : ""}" type="button" title="Für morgen merken">
-            ${saved ? "Gemerkt ✓" : "Für morgen"}
-          </button>
-        </div>
-      </div>
-    `;
-
-    card.querySelector(".pick-btn").addEventListener("click", () => handlePickVideo(video));
-    card.querySelector(".later-btn").addEventListener("click", () => toggleLaterVideo(video));
-    grid.appendChild(card);
-
-    if (!durationText && video.id) {
-      fetchVideoDuration(video.id).then(async (secs) => {
-        if (!secs) return;
-        video.duration = secs;
-        const pill = card.querySelector(".duration-pill");
-        if (pill) {
-          pill.textContent = formatDuration(secs);
-          pill.classList.remove("hidden");
-        }
-        await saveState(appState);
-      }).catch(() => {});
-    }
+  const quota = getDailyQuota(appState.settings);
+  const left = quota - picks.length - 1;
+  let question = "Dieses Video ansehen?";
+  if (appState.settings.block) {
+    if (left <= 0) question += quota === 1 ? " Es ist dann dein einziges Video heute." : " Es ist dann dein letztes Video heute.";
+    else question += ` Du kannst heute noch ${left} ${left === 1 ? "weiteres" : "weitere"} wählen.`;
   }
-}
+  if (!window.confirm(question)) return;
 
-async function handlePickVideo(video) {
   const today = getTodayString();
-  const prevPicks =
-    appState.picks && appState.picks.day === today && Array.isArray(appState.picks.videos)
-      ? appState.picks.videos
-      : [];
-
-  appState.picks = {
-    day: today,
-    videos: [...prevPicks, video],
-  };
-
-  if (!appState.watchedIds.includes(video.id)) {
-    appState.watchedIds.push(video.id);
-  }
-
-  // Falls das Video auf der Merkliste stand, entfernen
+  appState.picks = { day: today, videos: [...picks, video] };
+  if (!appState.watchedIds.includes(video.id)) appState.watchedIds.push(video.id);
   appState.later = appState.later.filter((v) => v.id !== video.id);
-  recordFocusDay(appState);
 
-  await saveState(appState);
-  updateStatsFooter();
-  await renderPlayer(video, true);
+  // Alles Sichtbare sofort, noch im Klick-Ereignis (so darf der Player automatisch starten).
+  showVideoInPlayer(video, true);
+  renderVideos();
   updateLockAndSlateVisibility();
+  updateStatsFooter();
+  void saveState(appState);
+  void loadVideoDetails(video);
 }
 
 function updateLockAndSlateVisibility() {
-  const today = getTodayString();
-  const lockStatus = isDayLocked(appState);
-  const slateSection = document.getElementById("slate-section");
-  const lockSection = document.getElementById("lock-section");
+  const lock = isDayLocked(appState);
+  const picks = getTodayPicks(appState);
+  const slateSection = $("slate-section");
+  const lockSection = $("lock-section");
 
-  const todayPicks =
-    appState.picks && appState.picks.day === today && Array.isArray(appState.picks.videos)
-      ? appState.picks.videos
-      : [];
-
-  if (todayPicks.length > 0) {
-    void renderPlayer(todayPicks[todayPicks.length - 1], false);
+  slateSection.classList.toggle("hidden", lock.locked);
+  if (!lock.locked) {
+    lockSection.classList.add("hidden");
+    clearBanner("quota");
+    return;
   }
-
-  if (lockStatus.locked) {
-    slateSection.classList.add("hidden");
-    if (todayPicks.length === 0) {
-      document.getElementById("lock-reason").textContent = lockStatus.reason;
-      lockSection.classList.remove("hidden");
-    } else {
-      lockSection.classList.add("hidden");
-      const quota = getDailyQuota(appState.settings);
-      showBanner(`Tageskontingent (${todayPicks.length}/${quota}) erreicht. Morgen gibt es neue Vorschläge.`);
-    }
+  if (picks.length === 0) {
+    $("lock-reason").textContent = lock.reason;
+    lockSection.classList.remove("hidden");
+    clearBanner("quota");
   } else {
     lockSection.classList.add("hidden");
-    slateSection.classList.remove("hidden");
+    showBanner(`${lock.reason} Morgen gibt es neue Vorschläge.`, "quota");
   }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Player
+// ---------------------------------------------------------------------------------------------
+
+const ytIframe = $("yt-player");
+const frameWrap = $("player-frame-wrap");
+const touchShield = $("player-touch-shield");
+const shieldOverlay = $("player-shield-overlay");
+const customControls = $("player-custom-controls");
+const btnPlayPause = $("ctrl-play-pause");
+const scrubber = $("ctrl-scrubber");
+const timeCurEl = $("ctrl-time-current");
+const timeTotEl = $("ctrl-time-total");
+const btnMute = $("ctrl-mute");
+const ytOrigins = new Set(["https://www.youtube-nocookie.com", "https://www.youtube.com"]);
+
+let ytDuration = 0;
+let ytCurrentTime = 0;
+let ytPlaying = false;
+let ytMuted = false;
+let isScrubbing = false;
+let handshakeTimer = null;
+let activeVideoId = null;
+let loadedEmbedId = null;
+
+function sendYtCommand(func, args = []) {
+  try {
+    ytIframe.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args }), "*");
+  } catch {}
+}
+
+function updateScrubberUI() {
+  timeCurEl.textContent = formatDuration(Math.floor(ytCurrentTime)) || "0:00";
+  if (ytDuration > 0) {
+    timeTotEl.textContent = formatDuration(Math.floor(ytDuration)) || "0:00";
+    if (!isScrubbing) {
+      scrubber.value = String(Math.min(1000, Math.max(0, Math.round((ytCurrentTime / ytDuration) * 1000))));
+    }
+  }
+  btnPlayPause.textContent = ytPlaying ? "❚❚" : "▶";
+  btnMute.textContent = ytMuted ? "🔇" : "🔊";
+}
+
+function resetPlayerControlState(initialDuration = 0) {
+  ytDuration = initialDuration || 0;
+  ytCurrentTime = 0;
+  ytPlaying = false;
+  isScrubbing = false;
+  scrubber.value = "0";
+  updateScrubberUI();
+}
+
+function startYoutubeHandshake() {
+  if (handshakeTimer) clearInterval(handshakeTimer);
+  let attempts = 0;
+  handshakeTimer = setInterval(() => {
+    attempts += 1;
+    try {
+      ytIframe.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*");
+    } catch {}
+    if (attempts > 40) {
+      clearInterval(handshakeTimer);
+      handshakeTimer = null;
+    }
+  }, 250);
+}
+
+function handleYtMessage(event) {
+  if (event.source !== ytIframe.contentWindow || !ytOrigins.has(event.origin)) return;
+  let data = event.data;
+  if (typeof data === "string") {
+    try {
+      data = JSON.parse(data);
+    } catch {
+      return;
+    }
+  }
+  if (!data || typeof data !== "object") return;
+  if (handshakeTimer && (data.event === "initialDelivery" || data.event === "infoDelivery")) {
+    clearInterval(handshakeTimer);
+    handshakeTimer = null;
+  }
+
+  const info = data.info;
+  if (!info || typeof info !== "object") return;
+  if (typeof info.duration === "number" && info.duration > 0) ytDuration = info.duration;
+  if (typeof info.currentTime === "number" && info.currentTime >= 0) ytCurrentTime = info.currentTime;
+  if (typeof info.muted === "boolean") ytMuted = info.muted;
+
+  if (typeof info.playerState === "number") {
+    const state = info.playerState;
+    if (state === 1 || state === 2 || state === 0) {
+      ytPlaying = state === 1;
+      // Ab dem Start übernehmen DayCue-Schutzschirm & eigene Leiste komplett
+      touchShield.classList.remove("hidden");
+      customControls.classList.remove("hidden");
+      if (state === 1) {
+        shieldOverlay.classList.add("hidden");
+      } else {
+        $("player-shield-title").textContent = state === 2 ? "Video pausiert" : "Video beendet";
+        $("player-shield-sub").textContent = state === 2 ? "Klicken zum Weiterspielen" : "Noch einmal ansehen";
+        shieldOverlay.classList.remove("hidden");
+      }
+    }
+  }
+  updateScrubberUI();
+}
+
+function embedUrl(videoId, autoplay) {
+  const origin = window.location.origin && window.location.origin !== "null" ? `&origin=${encodeURIComponent(window.location.origin)}` : "";
+  return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=${autoplay ? 1 : 0}&controls=0&disablekb=1&fs=0&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&enablejsapi=1${origin}`;
+}
+
+function setPlayerMeta(video, details) {
+  const date = formatUploadDate(details?.published ?? video.published);
+  $("player-original-title").textContent = details?.originalTitle || video.originalTitle || video.title;
+  $("player-channel").textContent = details?.channel || video.channel || "YouTube";
+  $("player-published").textContent = date;
+  $("player-published").classList.toggle("hidden", !date);
+  $("player-published-dot").classList.toggle("hidden", !date);
+  $("player-views").textContent = formatViews(details?.viewCount ?? video.viewCount);
+
+  if (!details) {
+    $("player-ratio-value").textContent = "–";
+    $("player-ratio-counts").textContent = "Wird ermittelt …";
+    $("player-ratio-fill").style.width = "100%";
+  } else if (typeof details.likeRatioPercent === "number") {
+    $("player-ratio-value").textContent = `${details.likeRatioPercent.toLocaleString("de-DE")} % Likes (${details.ratioText})`;
+    $("player-ratio-fill").style.width = `${Math.max(4, Math.min(100, details.likeRatioPercent))}%`;
+    $("player-ratio-counts").textContent = `${formatCompactCount(details.likes)} Likes · ${formatCompactCount(details.dislikes)} Dislikes`;
+  } else {
+    $("player-ratio-value").textContent = "Keine Daten";
+    $("player-ratio-counts").textContent = "Bewertungen nicht verfügbar";
+    $("player-ratio-fill").style.width = "100%";
+  }
+}
+
+// Zeigt das Video an. Lädt den Player nur neu, wenn ein anderes Video dran ist.
+function showVideoInPlayer(video, autoplay) {
+  activeVideoId = video.id;
+  const cached = appState.videoDetailsCache?.[video.id];
+  setPlayerMeta(video, cached ?? null);
+
+  if (loadedEmbedId === video.id) {
+    if (autoplay) sendYtCommand("playVideo");
+  } else {
+    loadedEmbedId = video.id;
+    touchShield.classList.add("hidden");
+    shieldOverlay.classList.add("hidden");
+    customControls.classList.add("hidden");
+    resetPlayerControlState(video.duration || 0);
+    ytIframe.src = embedUrl(video.id, autoplay);
+    startYoutubeHandshake();
+  }
+  $("player-section").classList.remove("hidden");
+  renderPickTabs();
+}
+
+async function loadVideoDetails(video) {
+  let details = appState.videoDetailsCache?.[video.id];
+  const complete = details && typeof details.viewCount === "number" && typeof details.likeRatioPercent === "number";
+  if (!complete) {
+    details = await fetchVideoDetails(video);
+    if (typeof details.viewCount === "number" || typeof details.likeRatioPercent === "number") {
+      appState.videoDetailsCache[video.id] = details;
+      await saveState(appState);
+    }
+  }
+  if (activeVideoId === video.id) setPlayerMeta(video, details);
+}
+
+function renderPickTabs() {
+  const picks = getTodayPicks(appState);
+  const box = $("pick-tabs");
+  box.classList.toggle("hidden", picks.length < 2);
+  box.replaceChildren(
+    ...picks.map((video, index) => {
+      const tab = el("button", "btn btn-secondary btn-sm pick-tab", `${index + 1}. ${video.title}`);
+      tab.type = "button";
+      tab.title = video.title;
+      tab.setAttribute("aria-pressed", String(video.id === activeVideoId));
+      tab.addEventListener("click", () => {
+        if (video.id === activeVideoId) return;
+        showVideoInPlayer(video, false);
+        void loadVideoDetails(video);
+      });
+      return tab;
+    })
+  );
+}
+
+function bindPlayerEvents() {
+  ytIframe.addEventListener("load", () => {
+    if (ytIframe.getAttribute("src")) startYoutubeHandshake();
+  });
+  window.addEventListener("message", handleYtMessage);
+
+  const togglePlayPause = () => {
+    if (ytPlaying) {
+      sendYtCommand("pauseVideo");
+    } else {
+      shieldOverlay.classList.add("hidden");
+      sendYtCommand("playVideo");
+    }
+  };
+  touchShield.addEventListener("click", togglePlayPause);
+  btnPlayPause.addEventListener("click", togglePlayPause);
+  shieldOverlay.addEventListener("click", () => {
+    shieldOverlay.classList.add("hidden");
+    sendYtCommand("playVideo");
+  });
+
+  scrubber.addEventListener("input", () => {
+    isScrubbing = true;
+    if (ytDuration > 0) {
+      timeCurEl.textContent = formatDuration(Math.floor((Number(scrubber.value) / 1000) * ytDuration)) || "0:00";
+    }
+  });
+  scrubber.addEventListener("change", () => {
+    if (ytDuration > 0) {
+      ytCurrentTime = (Number(scrubber.value) / 1000) * ytDuration;
+      sendYtCommand("seekTo", [ytCurrentTime, true]);
+    }
+    isScrubbing = false;
+  });
+
+  btnMute.addEventListener("click", () => {
+    sendYtCommand(ytMuted ? "unMute" : "mute");
+    ytMuted = !ytMuted;
+    updateScrubberUI();
+  });
+
+  // iPhones erlauben Vollbild nur für Video-Elemente, dort wäre der Knopf wirkungslos.
+  const btnFullscreen = $("ctrl-fullscreen");
+  if (!frameWrap.requestFullscreen) {
+    btnFullscreen.classList.add("hidden");
+  } else {
+    btnFullscreen.addEventListener("click", () => {
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else frameWrap.requestFullscreen().catch(() => {});
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Einstellungen
+// ---------------------------------------------------------------------------------------------
 
 // Rendert die 3-Tage-Sperre + 24h-Änderungsfenster im Einstellungs-Modal
 function renderQuotaSettingsSection() {
   const windowInfo = getQuotaWindowStatus(appState.quotaUnlockRequestAt);
-  const statusBox = document.getElementById("quota-lock-banner");
-  const requestBtn = document.getElementById("btn-request-quota-unlock");
-  const saveQuotaBtn = document.getElementById("btn-save-quota");
-  const countInput = document.getElementById("setting-count");
-  const weekdayGrid = document.getElementById("weekday-grid");
+  const statusBox = $("quota-lock-banner");
+  const requestBtn = $("btn-request-quota-unlock");
+  const saveQuotaBtn = $("btn-save-quota");
+  const weekdayGrid = $("weekday-grid");
 
-  countInput.value = appState.settings.count ?? 5;
-  document.getElementById("setting-max-minutes").value = appState.settings.maxMinutes ?? 60;
-  document.getElementById("setting-cutoff-hour").value = appState.settings.cutoffHour ?? 21;
-  document.getElementById("setting-block").checked = Boolean(appState.settings.block);
+  $("setting-count").value = appState.settings.count ?? 5;
+  $("setting-max-minutes").value = appState.settings.maxMinutes ?? 60;
+  $("setting-cutoff-hour").value = appState.settings.cutoffHour ?? 21;
+  $("setting-block").checked = Boolean(appState.settings.block);
 
   const isUnlocked = windowInfo.status === "open";
-  countInput.disabled = !isUnlocked;
-  document.getElementById("setting-max-minutes").disabled = !isUnlocked;
-  document.getElementById("setting-cutoff-hour").disabled = !isUnlocked;
-  document.getElementById("setting-block").disabled = !isUnlocked;
+  for (const id of ["setting-count", "setting-max-minutes", "setting-cutoff-hour", "setting-block"]) {
+    $(id).disabled = !isUnlocked;
+  }
 
   statusBox.className = "quota-status-box";
   if (windowInfo.status === "locked") {
@@ -440,77 +822,79 @@ function renderQuotaSettingsSection() {
     saveQuotaBtn.classList.add("hidden");
   }
 
-  weekdayGrid.innerHTML = "";
-  const picks = appState.settings.picks || [1, 1, 1, 1, 1, 2, 1];
+  weekdayGrid.replaceChildren();
+  const picks = appState.settings.picks;
   for (const dayIdx of WEEKDAY_DISPLAY_ORDER) {
-    const cell = document.createElement("label");
-    cell.className = "weekday-cell";
-    cell.innerHTML = `
-      <span>${WEEKDAY_LABELS[dayIdx]}</span>
-      <input type="number" min="1" max="10" data-day-idx="${dayIdx}" value="${picks[dayIdx] ?? 1}" ${isUnlocked ? "" : "disabled"} />
-    `;
-    weekdayGrid.appendChild(cell);
+    const cell = el("label", "weekday-cell");
+    const input = document.createElement("input");
+    input.type = "number";
+    input.min = "0"; // 0 = YouTube-freier Tag
+    input.max = "10";
+    input.dataset.dayIdx = String(dayIdx);
+    input.value = String(picks[dayIdx] ?? 1);
+    input.disabled = !isUnlocked;
+    cell.append(el("span", "", WEEKDAY_LABELS[dayIdx]), input);
+    weekdayGrid.append(cell);
   }
 }
 
 function renderChannelList() {
-  const listEl = document.getElementById("channel-list");
+  const listEl = $("channel-list");
   const channels = appState.settings.channels;
-  document.getElementById("modal-channel-count").textContent = String(channels.length);
+  $("modal-channel-count").textContent = String(channels.length);
 
   const q = channelSearchQuery.trim().toLowerCase();
-  const filtered = q
-    ? channels.filter((c) => c.title.toLowerCase().includes(q) || c.id.toLowerCase().includes(q))
-    : channels;
+  const filtered = q ? channels.filter((c) => c.title.toLowerCase().includes(q) || c.id.toLowerCase().includes(q)) : channels;
 
-  listEl.innerHTML = "";
-  for (const ch of filtered) {
-    const li = document.createElement("li");
-    li.className = "channel-item";
-    const currentPriority = levelToPriorityId(ch.level);
+  listEl.replaceChildren(
+    ...filtered.map((ch) => {
+      const li = el("li", "channel-item");
+      const meta = el("div", "channel-meta");
+      meta.append(el("strong", "", ch.title), el("span", "channel-id", ch.id));
 
-    const optionsHtml = PRIORITY_OPTIONS.map(
-      (opt) => `<option value="${opt.id}" ${opt.id === currentPriority ? "selected" : ""}>${opt.label}</option>`
-    ).join("");
+      const controls = el("div", "channel-controls");
+      const select = el("select", "priority-select");
+      select.setAttribute("aria-label", `Priorität für ${ch.title}`);
+      const current = levelToPriorityId(ch.level);
+      for (const opt of PRIORITY_OPTIONS) {
+        const option = el("option", "", opt.label);
+        option.value = opt.id;
+        option.selected = opt.id === current;
+        select.append(option);
+      }
+      select.addEventListener("change", async () => {
+        ch.level = priorityIdToLevel(select.value);
+        await saveState(appState);
+      });
 
-    li.innerHTML = `
-      <div class="channel-meta">
-        <strong>${ch.title}</strong>
-        <span class="channel-id">${ch.id}</span>
-      </div>
-      <div class="channel-controls">
-        <select class="priority-select" aria-label="Priorität für ${ch.title}">
-          ${optionsHtml}
-        </select>
-        <button class="btn btn-ghost btn-sm remove-ch-btn" type="button" title="Kanal entfernen">✕</button>
-      </div>
-    `;
+      const remove = el("button", "btn btn-ghost btn-sm remove-ch-btn", "✕");
+      remove.type = "button";
+      remove.title = "Kanal entfernen";
+      remove.addEventListener("click", async () => {
+        appState.settings.channels = appState.settings.channels.filter((c) => c.id !== ch.id);
+        await saveState(appState);
+        updateStatsFooter();
+        renderChannelList();
+      });
 
-    li.querySelector(".priority-select").addEventListener("change", async (e) => {
-      ch.level = priorityIdToLevel(e.target.value);
-      await saveState(appState);
-    });
-
-    li.querySelector(".remove-ch-btn").addEventListener("click", async () => {
-      appState.settings.channels = appState.settings.channels.filter((c) => c.id !== ch.id);
-      await saveState(appState);
-      updateStatsFooter();
-      renderChannelList();
-    });
-
-    listEl.appendChild(li);
-  }
+      controls.append(select, remove);
+      li.append(meta, controls);
+      return li;
+    })
+  );
 }
 
+// ---------------------------------------------------------------------------------------------
+// App-Installation
+// ---------------------------------------------------------------------------------------------
+
 function setupPWAInstall() {
-  if ("serviceWorker" in navigator) {
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
     navigator.serviceWorker.register("./sw.js").catch(() => {});
   }
 
-  const installBtn = document.getElementById("btn-install");
-  const isStandalone =
-    window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
-
+  const installBtn = $("btn-install");
+  const isStandalone = window.matchMedia("(display-mode: standalone)").matches || window.navigator.standalone === true;
   if (isStandalone) return;
 
   window.addEventListener("beforeinstallprompt", (e) => {
@@ -520,211 +904,45 @@ function setupPWAInstall() {
   });
 
   installBtn.addEventListener("click", async () => {
-    if (deferredInstallPrompt) {
-      deferredInstallPrompt.prompt();
-      await deferredInstallPrompt.userChoice;
-      deferredInstallPrompt = null;
-      installBtn.classList.add("hidden");
-    }
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    await deferredInstallPrompt.userChoice;
+    deferredInstallPrompt = null;
+    installBtn.classList.add("hidden");
   });
 }
 
-function bindEvents() {
-  const dialog = document.getElementById("settings-dialog");
+// ---------------------------------------------------------------------------------------------
+// Ereignisse
+// ---------------------------------------------------------------------------------------------
 
-  document.getElementById("btn-theme").addEventListener("click", async () => {
+function bindEvents() {
+  const dialog = $("settings-dialog");
+  bindPlayerEvents();
+
+  $("btn-theme").addEventListener("click", async () => {
     appState.theme = appState.theme === "dark" ? "light" : "dark";
     applyTheme(appState.theme);
     await saveState(appState);
   });
 
-  document.getElementById("btn-settings").addEventListener("click", () => {
+  $("btn-settings").addEventListener("click", () => {
     renderQuotaSettingsSection();
     renderChannelList();
     dialog.showModal();
   });
+  $("btn-close-settings").addEventListener("click", () => dialog.close());
 
-  document.getElementById("btn-close-settings").addEventListener("click", () => {
-    dialog.close();
-  });
-
-  const ytIframe = document.getElementById("yt-player");
-  const frameWrap = document.getElementById("player-frame-wrap");
-  const touchShield = document.getElementById("player-touch-shield");
-  const shieldOverlay = document.getElementById("player-shield-overlay");
-  const shieldTitle = document.getElementById("player-shield-title");
-  const shieldSub = document.getElementById("player-shield-sub");
-  const customControls = document.getElementById("player-custom-controls");
-  const btnPlayPause = document.getElementById("ctrl-play-pause");
-  const scrubber = document.getElementById("ctrl-scrubber");
-  const timeCurEl = document.getElementById("ctrl-time-current");
-  const timeTotEl = document.getElementById("ctrl-time-total");
-  const btnMute = document.getElementById("ctrl-mute");
-  const btnFullscreen = document.getElementById("ctrl-fullscreen");
-
-  let ytDuration = 0;
-  let ytCurrentTime = 0;
-  let ytPlaying = false;
-  let ytMuted = false;
-  let isScrubbing = false;
-
-  function sendYtCommand(func, args = []) {
-    try {
-      ytIframe.contentWindow?.postMessage(
-        JSON.stringify({ event: "command", func, args }),
-        "*"
-      );
-    } catch {}
-  }
-
-  function updateScrubberUI() {
-    timeCurEl.textContent = formatDuration(Math.floor(ytCurrentTime)) || "0:00";
-    if (ytDuration > 0) {
-      timeTotEl.textContent = formatDuration(Math.floor(ytDuration)) || "0:00";
-      if (!isScrubbing) {
-        scrubber.value = String(Math.min(1000, Math.max(0, Math.round((ytCurrentTime / ytDuration) * 1000))));
-      }
-    }
-    btnPlayPause.textContent = ytPlaying ? "❚❚" : "▶";
-    btnMute.textContent = ytMuted ? "🔇" : "🔊";
-  }
-
-  window.resetPlayerControlState = (initialDuration = 0) => {
-    ytDuration = initialDuration || 0;
-    ytCurrentTime = 0;
-    ytPlaying = false;
-    isScrubbing = false;
-    scrubber.value = "0";
-    updateScrubberUI();
-  };
-
-  let handshakeTimer = null;
-  window.startYoutubeHandshake = () => {
-    if (handshakeTimer) clearInterval(handshakeTimer);
-    let attempts = 0;
-    handshakeTimer = setInterval(() => {
-      attempts++;
-      try {
-        ytIframe.contentWindow?.postMessage(JSON.stringify({ event: "listening", id: 1, channel: "widget" }), "*");
-      } catch {}
-      if (attempts > 40) clearInterval(handshakeTimer);
-    }, 250);
-  };
-
-  ytIframe.addEventListener("load", () => {
-    window.startYoutubeHandshake();
-  });
-
-  window.addEventListener("message", (event) => {
-    if (!event.origin || !event.origin.includes("youtube")) return;
-    let data = event.data;
-    if (typeof data === "string") {
-      try {
-        data = JSON.parse(data);
-      } catch {
-        return;
-      }
-    }
-    if (!data || typeof data !== "object") return;
-    if (handshakeTimer && (data.event === "initialDelivery" || data.event === "infoDelivery")) {
-      clearInterval(handshakeTimer);
-      handshakeTimer = null;
-    }
-
-    const info = data.info;
-    if (!info || typeof info !== "object") return;
-
-    if (typeof info.duration === "number" && info.duration > 0) {
-      ytDuration = info.duration;
-    }
-    if (typeof info.currentTime === "number" && info.currentTime >= 0) {
-      ytCurrentTime = info.currentTime;
-    }
-    if (typeof info.muted === "boolean") {
-      ytMuted = info.muted;
-    }
-
-    if (typeof info.playerState === "number") {
-      if (info.playerState === 1) {
-        ytPlaying = true;
-        // Sobald das Video läuft, übernehmen DayCue-Schutzschirm & eigene Leiste komplett
-        touchShield.classList.remove("hidden");
-        customControls.classList.remove("hidden");
-        shieldOverlay.classList.add("hidden");
-      } else if (info.playerState === 2) {
-        ytPlaying = false;
-        touchShield.classList.remove("hidden");
-        customControls.classList.remove("hidden");
-        shieldTitle.textContent = "Video pausiert";
-        shieldSub.textContent = "Klicken zum Weiterspielen";
-        shieldOverlay.classList.remove("hidden");
-      } else if (info.playerState === 0) {
-        ytPlaying = false;
-        touchShield.classList.remove("hidden");
-        customControls.classList.remove("hidden");
-        shieldTitle.textContent = "Tagesvideo beendet";
-        shieldSub.textContent = "Noch einmal ansehen";
-        shieldOverlay.classList.remove("hidden");
-      }
-    }
-    updateScrubberUI();
-  });
-
-  function togglePlayPause() {
-    if (ytPlaying) {
-      sendYtCommand("pauseVideo");
-    } else {
-      shieldOverlay.classList.add("hidden");
-      sendYtCommand("playVideo");
-    }
-  }
-
-  touchShield.addEventListener("click", togglePlayPause);
-  btnPlayPause.addEventListener("click", togglePlayPause);
-
-  shieldOverlay.addEventListener("click", () => {
-    shieldOverlay.classList.add("hidden");
-    sendYtCommand("playVideo");
-  });
-
-  scrubber.addEventListener("input", () => {
-    isScrubbing = true;
-    if (ytDuration > 0) {
-      const previewSec = (Number(scrubber.value) / 1000) * ytDuration;
-      timeCurEl.textContent = formatDuration(Math.floor(previewSec)) || "0:00";
-    }
-  });
-
-  scrubber.addEventListener("change", () => {
-    if (ytDuration > 0) {
-      const targetSec = (Number(scrubber.value) / 1000) * ytDuration;
-      ytCurrentTime = targetSec;
-      sendYtCommand("seekTo", [targetSec, true]);
-    }
-    isScrubbing = false;
-  });
-
-  btnMute.addEventListener("click", () => {
-    if (ytMuted) {
-      sendYtCommand("unMute");
-      ytMuted = false;
-    } else {
-      sendYtCommand("mute");
-      ytMuted = true;
-    }
-    updateScrubberUI();
-  });
-
-  btnFullscreen.addEventListener("click", () => {
-    if (document.fullscreenElement) {
-      document.exitFullscreen().catch(() => {});
-    } else {
-      frameWrap.requestFullscreen?.().catch(() => {});
-    }
+  $("btn-relapse").addEventListener("click", async () => {
+    if (hasRelapsedToday(appState)) return;
+    if (!window.confirm("Rückfall für heute notieren? Dein Streak beginnt morgen von vorn.")) return;
+    reportRelapse(appState);
+    await saveState(appState);
+    updateStatsFooter();
   });
 
   // 3-Tage-Anfrage starten
-  document.getElementById("btn-request-quota-unlock").addEventListener("click", async () => {
+  $("btn-request-quota-unlock").addEventListener("click", async () => {
     const info = getQuotaWindowStatus(appState.quotaUnlockRequestAt);
     if (info.status === "locked" || info.status === "expired") {
       appState.quotaUnlockRequestAt = Date.now();
@@ -734,42 +952,41 @@ function bindEvents() {
   });
 
   // Kontingent innerhalb des offenen 24h-Fensters speichern
-  document.getElementById("btn-save-quota").addEventListener("click", async () => {
-    const info = getQuotaWindowStatus(appState.quotaUnlockRequestAt);
-    if (info.status !== "open") {
+  $("btn-save-quota").addEventListener("click", async () => {
+    if (getQuotaWindowStatus(appState.quotaUnlockRequestAt).status !== "open") {
       renderQuotaSettingsSection();
       return;
     }
-
-    const newCount = Math.min(10, Math.max(1, Number(document.getElementById("setting-count").value) || 5));
-    const newMaxMinutes = Math.min(240, Math.max(5, Number(document.getElementById("setting-max-minutes").value) || 60));
-    const newCutoffHour = Math.min(23, Math.max(0, Number(document.getElementById("setting-cutoff-hour").value) || 21));
-    const newBlock = document.getElementById("setting-block").checked;
-    const newPicks = [...(appState.settings.picks || [1, 1, 1, 1, 1, 2, 1])];
-    document.querySelectorAll("#weekday-grid input[data-day-idx]").forEach((inp) => {
-      const idx = Number(inp.dataset.dayIdx);
-      newPicks[idx] = Math.min(10, Math.max(1, Number(inp.value) || 1));
+    const clamp = (value, min, max, fallback) => {
+      const number = Number(value);
+      return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+    };
+    const settings = appState.settings;
+    settings.count = clamp($("setting-count").value, 1, 10, 5);
+    settings.maxMinutes = clamp($("setting-max-minutes").value, 5, 240, 60);
+    settings.cutoffHour = clamp($("setting-cutoff-hour").value, 0, 23, 21);
+    settings.block = $("setting-block").checked;
+    const newPicks = [...settings.picks];
+    document.querySelectorAll("#weekday-grid input[data-day-idx]").forEach((input) => {
+      newPicks[Number(input.dataset.dayIdx)] = clamp(input.value, 0, 10, 1);
     });
-
-    appState.settings.count = newCount;
-    appState.settings.maxMinutes = newMaxMinutes;
-    appState.settings.cutoffHour = newCutoffHour;
-    appState.settings.block = newBlock;
-    appState.settings.picks = newPicks;
+    settings.picks = newPicks;
     appState.quotaUnlockRequestAt = null; // Fenster nach Speichern wieder schließen
     await saveState(appState);
 
     renderQuotaSettingsSection();
     updateStatsFooter();
     updateLockAndSlateVisibility();
+    // Wurde die Anzahl oder maximale Länge geändert, hat sich der Schlüssel geändert: neue Auswahl laden.
+    refreshSlate();
   });
 
   // Kanal hinzufügen über @Name, Link oder UC-ID
-  document.getElementById("add-channel-form").addEventListener("submit", async (e) => {
+  $("add-channel-form").addEventListener("submit", async (e) => {
     e.preventDefault();
-    const input = document.getElementById("new-channel-input");
-    const feedback = document.getElementById("channel-feedback");
-    const btn = document.getElementById("btn-add-channel");
+    const input = $("new-channel-input");
+    const feedback = $("channel-feedback");
+    const btn = $("btn-add-channel");
     const raw = input.value.trim();
     if (!raw) return;
 
@@ -782,11 +999,7 @@ function bindEvents() {
       if (appState.settings.channels.some((c) => c.id === channelData.id)) {
         feedback.textContent = `„${channelData.title}“ ist bereits gespeichert.`;
       } else {
-        appState.settings.channels.unshift({
-          id: channelData.id,
-          title: channelData.title,
-          level: 3,
-        });
+        appState.settings.channels.unshift({ id: channelData.id, title: channelData.title, level: 3 });
         await saveState(appState);
         updateStatsFooter();
         renderChannelList();
@@ -800,53 +1013,53 @@ function bindEvents() {
     }
   });
 
-  document.getElementById("channel-search").addEventListener("input", (e) => {
+  $("channel-search").addEventListener("input", (e) => {
     channelSearchQuery = e.target.value;
     renderChannelList();
   });
 
-  // Begrenzung für „Neu mischen“ auf 1× pro Tag
-  document.getElementById("btn-refresh-slate").addEventListener("click", async () => {
-    if (getRemainingReshuffles(appState) <= 0) return;
-    const today = getTodayString();
-    appState.reshuffles = {
-      day: today,
-      count: (appState.reshuffles?.day === today ? Number(appState.reshuffles.count) || 0 : 0) + 1,
-    };
-    await saveState(appState);
-    updateReshuffleButton();
-
-    const videos = await ensureTodaySlate(true);
-    renderVideos(videos);
+  // „Neu mischen“: 1× pro Tag. Der Versuch zählt erst, wenn die neue Auswahl wirklich geladen wurde.
+  $("btn-refresh-slate").addEventListener("click", async () => {
+    if (getRemainingReshuffles(appState) <= 0 || slateJob) return;
+    try {
+      const videos = await ensureTodaySlate(true);
+      renderVideos(videos);
+    } catch (err) {
+      showBanner(`Neu mischen hat nicht geklappt: ${err.message} Dein Versuch bleibt erhalten.`, "slate");
+    } finally {
+      updateReshuffleButton();
+    }
   });
 
   // Backup Export / Import
-  document.getElementById("btn-export-json").addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(appState, null, 2)], { type: "application/json" });
+  $("btn-export-json").addEventListener("click", () => {
+    const { feedCache, ...backup } = appState;
+    const blob = new Blob([JSON.stringify(backup, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
     a.download = `daycue-backup-${getTodayString()}.json`;
     a.click();
-    URL.revokeObjectURL(url);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 
-  document.getElementById("input-import-json").addEventListener("change", async (e) => {
+  $("input-import-json").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
     try {
       const parsed = JSON.parse(await file.text());
-      if (Array.isArray(parsed.watchedIds)) {
-        appState.watchedIds = Array.from(new Set([...appState.watchedIds, ...parsed.watchedIds]));
-      }
-      if (Array.isArray(parsed.shownIds)) {
-        appState.shownIds = Array.from(new Set([...appState.shownIds, ...parsed.shownIds]));
-      }
-      if (Array.isArray(parsed.later)) {
-        appState.later = parsed.later;
-      }
+      const ids = (list) => (Array.isArray(list) ? list.filter((id) => /^[\w-]{11}$/.test(id ?? "")) : []);
+      appState.watchedIds = Array.from(new Set([...appState.watchedIds, ...ids(parsed.watchedIds)]));
+      appState.shownIds = Array.from(new Set([...appState.shownIds, ...ids(parsed.shownIds)]));
+      if (Array.isArray(parsed.later)) appState.later = normalizeLater([...appState.later, ...parsed.later]);
       if (Array.isArray(parsed.settings?.channels)) {
-        appState.settings.channels = parsed.settings.channels;
+        const imported = sanitizeChannels(parsed.settings.channels);
+        if (imported.length) appState.settings.channels = imported;
+      }
+      const days = (list) => (Array.isArray(list) ? list.filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d ?? "")) : []);
+      appState.stats.relapses = Array.from(new Set([...appState.stats.relapses, ...days(parsed.stats?.relapses)])).sort();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(parsed.stats?.firstDay ?? "") && parsed.stats.firstDay < appState.stats.firstDay) {
+        appState.stats.firstDay = parsed.stats.firstDay;
       }
       await saveState(appState);
       updateStatsFooter();
@@ -854,29 +1067,49 @@ function bindEvents() {
       showBanner("Backup erfolgreich importiert.");
     } catch {
       showBanner("Die Backup-Datei konnte nicht gelesen werden.");
+    } finally {
+      e.target.value = "";
     }
   });
+
+  // Tageswechsel und Sperrzeit auch dann beachten, wenn die App lange offen bleibt
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible") return;
+    if (getTodayString() !== startDay) location.reload();
+    else updateLockAndSlateVisibility();
+  });
+  setInterval(() => {
+    if (getTodayString() !== startDay) location.reload();
+    else updateLockAndSlateVisibility();
+  }, 60_000);
+}
+
+async function refreshSlate() {
+  if (isDayLocked(appState).locked) return;
+  try {
+    renderVideos(await ensureTodaySlate(false));
+  } catch (err) {
+    showBanner(`Fehler beim Laden der Kanäle: ${err.message}`, "slate");
+  }
 }
 
 async function init() {
-  document.getElementById("today-label").textContent = formatDateHeading();
+  $("today-label").textContent = formatDateHeading();
   appState = await loadState();
   applyTheme(appState.theme);
+  bindEvents();
+  setupPWAInstall();
   updateStatsFooter();
   updateReshuffleButton();
-  setupPWAInstall();
-  bindEvents();
-  updateLockAndSlateVisibility();
 
-  const lockStatus = isDayLocked(appState);
-  if (!lockStatus.locked) {
-    try {
-      const videos = await ensureTodaySlate(false);
-      renderVideos(videos);
-    } catch (err) {
-      showBanner(`Fehler beim Laden der Kanäle: ${err.message}`);
-    }
+  const picks = getTodayPicks(appState);
+  if (picks.length) {
+    const last = picks[picks.length - 1];
+    showVideoInPlayer(last, false);
+    void loadVideoDetails(last);
   }
+  updateLockAndSlateVisibility();
+  await refreshSlate();
 }
 
 init();
