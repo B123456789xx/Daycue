@@ -3,5 +3,5 @@
 // zum Beispiel: "https://mein-proxy.example.workers.dev/?url="
 // Leer lassen, dann werden nur die öffentlichen Proxys benutzt.
 export const config = {
-  proxyUrl: "",
+  proxyUrl: "https://blue-wood-cc97.beat-loeffler.workers.dev/?url=",
 };

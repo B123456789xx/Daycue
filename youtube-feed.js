@@ -5,18 +5,49 @@ const videoIdPattern = /^[\w-]{11}$/;
 const youtube = "https://www.youtube.com";
 
 const publicProxies = [
-  (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}`,
-  (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}`,
-  (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}`,
-  (target) => `https://api.cors.lol/?url=${encodeURIComponent(target)}`,
-  (target) => `https://thingproxy.freeboard.io/fetch/${target}`,
+  { name: "allorigins", build: (target) => `https://api.allorigins.win/raw?url=${encodeURIComponent(target)}` },
+  { name: "corsproxy", build: (target) => `https://corsproxy.io/?url=${encodeURIComponent(target)}` },
+  { name: "codetabs", build: (target) => `https://api.codetabs.com/v1/proxy?quest=${encodeURIComponent(target)}` },
+  { name: "corslol", build: (target) => `https://api.cors.lol/?url=${encodeURIComponent(target)}` },
+  { name: "thingproxy", build: (target) => `https://thingproxy.freeboard.io/fetch/${target}` },
 ];
 
-// Eigener Proxy zuerst. Ein Proxy, der gerade Fehler liefert, rutscht in der Reihenfolge nach hinten.
+// Jeder Proxy hat einen Wert "score" (gemessene Antwortzeit in ms, gleitender Durchschnitt; Fehler zählen als FAIL_MS).
+// Der schnellste kommt zuerst. Die Werte bleiben im Browser gespeichert (HEALTH_TTL_MS), damit nicht bei jedem
+// Start wieder zuerst der Proxy dran ist, der gestern ausgefallen ist. Der eigene Proxy startet als Favorit.
+const NEUTRAL_MS = 3000;
+const OWN_START_MS = 600;
+const FAIL_MS = 12000;
+const HEALTH_KEY = "daycue-proxy-health-v1";
+const HEALTH_TTL_MS = 6 * 60 * 60 * 1000;
+
 const proxies = [
-  ...(config.proxyUrl ? [(target) => `${config.proxyUrl}${encodeURIComponent(target)}`] : []),
+  ...(config.proxyUrl ? [{ name: "own", build: (target) => `${config.proxyUrl}${encodeURIComponent(target)}`, start: OWN_START_MS }] : []),
   ...publicProxies,
-].map((build) => ({ build, failures: 0 }));
+].map((proxy) => ({ ...proxy, score: proxy.start ?? NEUTRAL_MS, at: 0 }));
+
+try {
+  const saved = JSON.parse(localStorage.getItem(HEALTH_KEY) || "{}");
+  for (const proxy of proxies) {
+    const entry = saved[proxy.name];
+    if (entry && Number.isFinite(entry.score) && Date.now() - entry.at < HEALTH_TTL_MS) {
+      proxy.score = Math.min(FAIL_MS, Math.max(50, entry.score));
+      proxy.at = entry.at;
+    }
+  }
+} catch {}
+
+let healthTimer = null;
+function recordProxy(proxy, ms) {
+  proxy.score = Math.round(proxy.score * 0.6 + Math.min(FAIL_MS, ms) * 0.4);
+  proxy.at = Date.now();
+  clearTimeout(healthTimer);
+  healthTimer = setTimeout(() => {
+    try {
+      localStorage.setItem(HEALTH_KEY, JSON.stringify(Object.fromEntries(proxies.map((p) => [p.name, { score: p.score, at: p.at }]))));
+    } catch {}
+  }, 400);
+}
 
 export class ChannelError extends Error {
   constructor(message, status = 400) {
@@ -52,29 +83,41 @@ function channelPath(input) {
   throw new ChannelError("Gib einen Kanallink ein, zum Beispiel youtube.com/@NASA.");
 }
 
-const REQUEST_TIMEOUT_MS = 9000;
-const HEDGE_DELAY_MS = 2200;
+const REQUEST_TIMEOUT_MS = 8000;
+const HEDGE_DELAY_MS = 2000;
 const NOT_FOUND = Symbol("not-found");
+const GIVE_UP_AFTER = 8; // so viele Kanäle ohne einen einzigen Erfolg, dann gilt das Laden als gescheitert
 
 // Ein einzelner Proxy-Versuch: Text bei Erfolg, NOT_FOUND bei 404, sonst null.
 // penalize=false: Scheitert nur eine HTML-Seite (z. B. Cookie-Abfrage), taugt der Proxy für Feeds trotzdem.
+// Die Antwortzeit wird gemerkt. Ein Proxy, der zu langsam war und deshalb abgebrochen wurde, weil ein anderer
+// schon geantwortet hat, rutscht ebenfalls nach hinten (sonst würde ein träger Proxy nie bemerkt).
 async function tryProxy(proxy, url, validate, cancel, penalize) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const onCancel = () => controller.abort();
   cancel.addEventListener("abort", onCancel, { once: true });
+  const started = Date.now();
   try {
     const response = await fetch(proxy.build(url), { signal: controller.signal });
-    if (response.status === 404) return NOT_FOUND;
+    if (response.status === 404) {
+      recordProxy(proxy, Date.now() - started);
+      return NOT_FOUND;
+    }
     const text = response.ok ? await response.text() : "";
     if (text && validate(text)) {
-      proxy.failures = 0;
+      recordProxy(proxy, Date.now() - started);
       return text;
     }
-    if (penalize) proxy.failures += 1;
+    if (penalize) recordProxy(proxy, FAIL_MS);
     return null;
   } catch {
-    if (penalize && !cancel.aborted) proxy.failures += 1;
+    const waited = Date.now() - started;
+    if (cancel.aborted) {
+      if (penalize && waited > HEDGE_DELAY_MS) recordProxy(proxy, waited);
+    } else if (penalize) {
+      recordProxy(proxy, FAIL_MS);
+    }
     return null;
   } finally {
     clearTimeout(timer);
@@ -87,7 +130,7 @@ async function tryProxy(proxy, url, validate, cancel, penalize) {
 // validate(text): Manche Proxys antworten bei Überlastung mit 200 und einer Fehlerseite.
 // Solche Antworten zählen als Fehler.
 function download(url, validate = () => true, { penalize = true } = {}) {
-  const order = [...proxies].sort((a, b) => a.failures - b.failures);
+  const order = [...proxies].sort((a, b) => a.score - b.score);
   const stop = new AbortController();
 
   return new Promise((resolve, reject) => {
@@ -227,6 +270,14 @@ export async function loadChannel(rawInput) {
   throw new ChannelError("Der Feed für reguläre Videos ist gerade nicht verfügbar. Versuch es später erneut.", 502);
 }
 
+// Feed der regulären Videos eines Kanals (eine einzige Anfrage, ohne Zweitversuch über den Kanal-Feed).
+export async function loadChannelFeed(id) {
+  if (!channelIdPattern.test(id ?? "")) throw new ChannelError("Ungültige Kanal-ID.", 400);
+  const response = await download(`${youtube}/feeds/videos.xml?playlist_id=UULF${id.slice(2)}`, isFeed);
+  if (!response.ok) throw new ChannelError("Für diesen Kanal gibt es keinen Feed mit regulären Videos.", response.status);
+  return readFeed(response.text, id);
+}
+
 // Zufällige Reihenfolge der Kanäle, gewichtet nach Priorität (hohe Priorität tendenziell früher).
 function weightedOrder(channels, random) {
   const pool = channels.map((channel) => ({ channel, weight: Math.max(1, Number(channel.level) || 3) }));
@@ -246,50 +297,96 @@ function weightedOrder(channels, random) {
   return order;
 }
 
-// Lädt nur so viele Kanäle, wie für die Auswahl nötig sind (statt immer alle 52), je 3 gleichzeitig.
+// Lädt nur so viele Kanäle, wie für die Auswahl nötig sind (statt immer alle 52).
+// - Mehrere Kanäle laufen gleichzeitig (concurrency). Sobald genug da ist, geht es sofort weiter: Es wird nicht
+//   auf den langsamsten Kanal einer Gruppe gewartet. Nachzügler laufen im Hintergrund weiter und landen im Cache.
+// - Nach softDeadlineMs reicht ein kleinerer Vorrat (halb so viele Kanäle/Videos), damit ein einzelner zäher
+//   Kanal die Auswahl nicht aufhält.
 // cache: { [channelId]: { videos } } gilt für den ganzen Tag, damit "Neu mischen" nichts neu laden muss.
-export async function loadFeeds(channels = [], {
+export function loadFeeds(channels = [], {
   cache = {},
   wantVideos = 20,
   wantChannels = 6,
   maxChannels = 18,
+  concurrency = 4,
+  softDeadlineMs = 8000,
+  onProgress = () => {},
   random = Math.random,
 } = {}) {
   const active = channels.filter((c) => c && c.id && Number(c.level ?? 3) > 0);
   const order = weightedOrder(active, random);
+  const targetChannels = Math.min(wantChannels, active.length);
+  const minChannels = Math.min(Math.max(2, Math.ceil(targetChannels / 2)), active.length);
+  const minVideos = Math.ceil(wantVideos / 2);
   const videos = [];
-  let loaded = 0;
+  let reached = 0; // Kanäle, die geantwortet haben
+  let withVideos = 0; // davon mit mindestens einem Video
   let tried = 0;
+  let next = 0;
+  let inFlight = 0;
+  let finished = false;
 
-  const take = (channel, feed) => {
-    loaded += 1;
-    for (const video of feed.videos) {
-      videos.push({ ...video, channelId: channel.id, channel: channel.title || feed.title || video.channel });
-    }
-  };
+  return new Promise((resolve, reject) => {
+    let softTimer = null;
+    let softPassed = false;
 
-  for (let i = 0; i < order.length; ) {
-    const enough = videos.length >= wantVideos && loaded >= Math.min(wantChannels, active.length);
-    if (enough || tried >= maxChannels) break;
-    const batch = [];
-    while (i < order.length && batch.length < 3) {
-      const channel = order[i++];
-      if (cache[channel.id]) take(channel, cache[channel.id]);
-      else batch.push(channel);
-    }
-    tried += batch.length;
-    const settled = await Promise.allSettled(batch.map((channel) => loadChannel(channel.id)));
-    settled.forEach((result, index) => {
-      if (result.status !== "fulfilled" || !Array.isArray(result.value?.videos)) return;
-      cache[batch[index].id] = { title: result.value.title, videos: result.value.videos };
-      take(batch[index], cache[batch[index].id]);
-    });
-  }
+    const take = (channel, feed) => {
+      reached += 1;
+      if (!feed.videos.length) return;
+      withVideos += 1;
+      for (const video of feed.videos) {
+        videos.push({ ...video, channelId: channel.id, channel: channel.title || feed.title || video.channel });
+      }
+    };
+    const enough = () => videos.length >= wantVideos && withVideos >= targetChannels;
+    const goodEnough = () => withVideos >= minChannels && videos.length >= minVideos;
 
-  if (active.length && loaded === 0) {
-    throw new ChannelError("Die Kanäle sind gerade nicht erreichbar. Versuch es später noch einmal.", 502);
-  }
-  return { videos, loadedChannels: loaded };
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(softTimer);
+      if (active.length && reached === 0) {
+        const hint = config.proxyUrl ? "" : " Tipp: Mit einem eigenen Proxy (siehe README) klappt das Laden zuverlässig und schnell.";
+        reject(new ChannelError(`Die Kanäle sind gerade nicht erreichbar. Versuch es später noch einmal.${hint}`, 502));
+      } else {
+        resolve({ videos, loadedChannels: reached });
+      }
+    };
+
+    const pump = () => {
+      if (finished) return;
+      // Hat bisher kein einziger Kanal geantwortet, sind die Proxys wohl down: nach GIVE_UP_AFTER Versuchen aufgeben.
+      while (inFlight < concurrency && next < order.length && tried < (reached === 0 ? Math.min(GIVE_UP_AFTER, maxChannels) : maxChannels)) {
+        const channel = order[next++];
+        if (cache[channel.id]) {
+          take(channel, cache[channel.id]);
+          if (enough()) return finish();
+          continue;
+        }
+        tried += 1;
+        inFlight += 1;
+        loadChannelFeed(channel.id)
+          .then((feed) => {
+            cache[channel.id] = { title: feed.title, videos: feed.videos };
+            if (!finished) take(channel, cache[channel.id]); // Nachzügler nur noch im Cache, nicht in der laufenden Auswahl
+          })
+          .catch(() => {})
+          .finally(() => {
+            inFlight -= 1;
+            if (!finished) onProgress({ ready: withVideos, wanted: targetChannels });
+            if (enough() || (softPassed && goodEnough())) finish();
+            else pump();
+          });
+      }
+      if (enough() || inFlight === 0) finish();
+    };
+
+    softTimer = setTimeout(() => {
+      softPassed = true;
+      if (goodEnough()) finish();
+    }, softDeadlineMs);
+    pump();
+  });
 }
 
 function parseIsoDuration(iso) {

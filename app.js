@@ -235,6 +235,8 @@ async function resolveDurations(videos, deadline) {
 
 async function buildSlate(force, today, key) {
   const loadingEl = $("loading-state");
+  const loadingText = loadingEl.querySelector(".moon-loader-text");
+  loadingText.textContent = "Lade Videos";
   loadingEl.classList.remove("hidden");
   if (!force) $("video-grid").replaceChildren();
   updateReshuffleButton();
@@ -252,6 +254,9 @@ async function buildSlate(force, today, key) {
       cache: feedCache.channels,
       wantVideos: settings.count * 4,
       wantChannels: settings.count + 3,
+      onProgress: ({ ready, wanted }) => {
+        loadingText.textContent = `Lade Videos … ${ready} von ${wanted} Kanälen`;
+      },
     });
 
     // Beim Neu-Mischen bleiben die bisherigen Vorschläge draußen.

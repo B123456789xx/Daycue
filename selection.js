@@ -103,34 +103,31 @@ export function priorityIdToLevel(id) {
   return found ? found.level : 3;
 }
 
-export function mergeChannels(storedChannels = []) {
-  const map = new Map();
-  for (const ch of savedChannels) {
-    if (ch && ch.id) {
-      map.set(ch.id, { id: ch.id, title: ch.title || ch.id, level: ch.level ?? 3 });
-    }
+const VIDEO_ID_PATTERN = /^[\w-]{11}$/;
+const CHANNEL_ID_PATTERN = /^UC[\w-]{22}$/;
+const VALID_LEVELS = new Set(PRIORITY_OPTIONS.map((p) => p.level));
+
+// Bereinigt eine Kanalliste aus dem Speicher oder aus einem Backup: nur gültige IDs, keine Doppelten, gültige Priorität.
+export function sanitizeChannels(list) {
+  const seen = new Set();
+  const out = [];
+  for (const ch of Array.isArray(list) ? list : []) {
+    const id = typeof ch?.id === "string" ? ch.id.trim() : "";
+    if (!CHANNEL_ID_PATTERN.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    const level = Number(ch.level);
+    out.push({
+      id,
+      title: typeof ch.title === "string" && ch.title.trim() ? ch.title.trim() : id,
+      level: VALID_LEVELS.has(level) ? level : 3,
+    });
   }
-  for (const ch of storedChannels) {
-    if (ch && ch.id) {
-      map.set(ch.id, { id: ch.id, title: ch.title || ch.id, level: ch.level ?? 3 });
-    }
-  }
-  return Array.from(map.values());
+  return out;
 }
 
-export function buildSlateKey(settings, channels) {
-  const channelSig = channels
-    .map((c) => `${c.id}:${c.level ?? 3}`)
-    .sort()
-    .join(",");
-  return JSON.stringify([
-    settings.count,
-    settings.picks,
-    settings.maxMinutes,
-    settings.cutoffHour,
-    settings.block,
-    channelSig,
-  ]);
+// Schlüssel der Tagesauswahl: Ändert sich Anzahl oder maximale Länge, wird neu ausgewählt.
+export function buildSlateKey(settings) {
+  return JSON.stringify([Number(settings?.count) || 5, Number(settings?.maxMinutes) || 60]);
 }
 
 // Prüft den Status der 3-Tage-Wartezeit + 24h-Änderungsfenster für Tages-/Wochentags-Kontingente
@@ -142,28 +139,20 @@ export function getQuotaWindowStatus(requestTimestamp, now = Date.now()) {
   const closesAt = opensAt + WINDOW_24H_MS;
 
   if (now < opensAt) {
-    return {
-      status: "waiting",
-      opensAt,
-      closesAt,
-      remainingMs: opensAt - now,
-    };
+    return { status: "waiting", opensAt, closesAt, remainingMs: opensAt - now };
   }
-  if (now >= opensAt && now <= closesAt) {
-    return {
-      status: "open",
-      opensAt,
-      closesAt,
-      remainingMs: closesAt - now,
-    };
+  if (now <= closesAt) {
+    return { status: "open", opensAt, closesAt, remainingMs: closesAt - now };
   }
-  return {
-    status: "expired",
-    opensAt,
-    closesAt,
-  };
+  return { status: "expired", opensAt, closesAt };
 }
 
+// Wählt die Tagesauswahl.
+//  1. Höchstens ein Video von der Merkliste („Für morgen“), frühestens am Tag nach dem Merken,
+//     das am längsten nicht gezeigte zuerst. Es bekommt das Feld `later: true`.
+//  2. Der Rest kommt aus den aktiven Kanälen: ungesehen, nicht zu lang, möglichst neu,
+//     möglichst jeder Kanal nur einmal, gewichtet nach Priorität.
+// Rückgabe: { videos, laterShownIds }
 export function pickDailyVideos({
   candidates = [],
   channels = [],
@@ -172,87 +161,92 @@ export function pickDailyVideos({
   shownIds = [],
   laterVideos = [],
   excludeIds = [],
-}) {
-  const watchedSet = new Set(watchedIds);
-  const shownSet = new Set(shownIds);
-  const excludeSet = new Set(excludeIds);
-  const activeChannelMap = new Map(
-    channels
-      .filter((c) => Number(c.level ?? 3) > 0)
-      .map((c) => [c.id, Math.max(1, Number(c.level) || 3)])
+  durations = {},
+  today = "",
+  random = Math.random,
+} = {}) {
+  const watched = new Set(watchedIds);
+  const shown = new Set(shownIds);
+  const excluded = new Set(excludeIds);
+  const weights = new Map(
+    channels.filter((c) => Number(c.level ?? 3) > 0).map((c) => [c.id, Math.max(1, Number(c.level) || 3)])
   );
-  const maxSeconds = (Number(settings.maxMinutes) || 60) * 60;
-  const targetCount = Math.max(1, Math.min(10, Number(settings.count) || 5));
+  const maxSeconds = Number(settings.maxMinutes) > 0 ? Number(settings.maxMinutes) * 60 : 0;
+  const target = Math.max(1, Math.min(10, Number(settings.count) || 5));
+
+  const durationOf = (video) => (typeof video.duration === "number" ? video.duration : durations?.[video.id]);
+  const tooLong = (video) => {
+    const seconds = durationOf(video);
+    return maxSeconds > 0 && typeof seconds === "number" && seconds > maxSeconds;
+  };
 
   const picked = [];
   const usedIds = new Set();
   const usedChannels = new Set();
-  const consumedLaterIds = [];
+  const laterShownIds = [];
 
-  // 1. Zuerst Videos aus „Für morgen merken“ (later) übernehmen
-  for (const lv of laterVideos) {
-    if (picked.length >= targetCount) break;
-    if (!lv || !lv.id || watchedSet.has(lv.id) || usedIds.has(lv.id) || excludeSet.has(lv.id)) continue;
-    picked.push(lv);
-    usedIds.add(lv.id);
-    if (lv.channelId || lv.channel) usedChannels.add(lv.channelId || lv.channel);
-    consumedLaterIds.push(lv.id);
-  }
-
-  // 2. Restliche Plätze aus aktiven Kanälen auffüllen
-  let pool = candidates.filter((v) => {
-    if (!v || !v.id || watchedSet.has(v.id) || usedIds.has(v.id) || excludeSet.has(v.id)) return false;
-    if (v.channelId && !activeChannelMap.has(v.channelId)) return false;
-    if (typeof v.duration === "number" && v.duration > 0 && v.duration > maxSeconds) return false;
-    return true;
-  });
-
-  // Bevorzuge Videos, die noch nicht gezeigt wurden
-  const freshPool = pool.filter((v) => !shownSet.has(v.id));
-  if (freshPool.length >= targetCount - picked.length) {
-    pool = freshPool;
-  }
-
-  // Neueste Videos je Kanal bevorzugen (oberste 6 Einträge pro Kanal)
-  const perChannelCount = new Map();
-  const sortedPool = [...pool].sort((a, b) => (b.published || 0) - (a.published || 0));
-  const recentPool = sortedPool.filter((v) => {
-    const key = v.channelId || v.channel;
-    const cnt = perChannelCount.get(key) || 0;
-    if (cnt >= 6) return false;
-    perChannelCount.set(key, cnt + 1);
-    return true;
-  });
-
-  const remaining = recentPool.length > 0 ? recentPool : sortedPool;
-
-  while (picked.length < targetCount && remaining.length > 0) {
-    const eligible = remaining.filter((v) => !usedChannels.has(v.channelId || v.channel));
-    const currentList = eligible.length > 0 ? eligible : remaining;
-
-    const totalWeight = currentList.reduce(
-      (sum, v) => sum + (activeChannelMap.get(v.channelId) ?? 3),
-      0
+  // 1. Ein Video von der Merkliste (die Länge wird hier bewusst nicht geprüft: Du hast es selbst gemerkt)
+  const due = laterVideos
+    .filter(
+      (v) =>
+        v && VIDEO_ID_PATTERN.test(v.id ?? "") && (v.addedDay ?? "") < today && !watched.has(v.id) && !excluded.has(v.id)
+    )
+    .sort(
+      (a, b) =>
+        (a.lastShown ?? "").localeCompare(b.lastShown ?? "") || (a.addedDay ?? "").localeCompare(b.addedDay ?? "")
     );
-    let r = Math.random() * totalWeight;
-    let chosenIdx = 0;
+  if (due.length) {
+    const video = due[0];
+    picked.push({ ...video, later: true });
+    usedIds.add(video.id);
+    usedChannels.add(video.channelId || video.channel);
+    laterShownIds.push(video.id);
+  }
 
-    for (let i = 0; i < currentList.length; i++) {
-      r -= activeChannelMap.get(currentList[i].channelId) ?? 3;
-      if (r <= 0) {
-        chosenIdx = i;
+  // 2. Rest aus den aktiven Kanälen
+  const seen = new Set();
+  let pool = candidates.filter((v) => {
+    if (!v || !VIDEO_ID_PATTERN.test(v.id ?? "")) return false;
+    if (watched.has(v.id) || usedIds.has(v.id) || excluded.has(v.id) || seen.has(v.id)) return false;
+    if (v.channelId && !weights.has(v.channelId)) return false;
+    if (tooLong(v)) return false;
+    seen.add(v.id);
+    return true;
+  });
+
+  // Ungezeigte Videos bevorzugen, wenn es davon genug gibt
+  const fresh = pool.filter((v) => !shown.has(v.id));
+  if (fresh.length >= target - picked.length) pool = fresh;
+
+  // Pro Kanal nur die neuesten 6 Einträge
+  const perChannel = new Map();
+  const sorted = [...pool].sort((a, b) => (b.published || 0) - (a.published || 0));
+  const recent = sorted.filter((v) => {
+    const key = v.channelId || v.channel;
+    const count = perChannel.get(key) || 0;
+    perChannel.set(key, count + 1);
+    return count < 6;
+  });
+  const remaining = recent.length ? recent : sorted;
+
+  while (picked.length < target && remaining.length) {
+    const eligible = remaining.filter((v) => !usedChannels.has(v.channelId || v.channel));
+    const list = eligible.length ? eligible : remaining;
+    const weightOf = (v) => weights.get(v.channelId) ?? 3;
+    let draw = random() * list.reduce((sum, v) => sum + weightOf(v), 0);
+    let index = list.length - 1;
+    for (let i = 0; i < list.length; i += 1) {
+      draw -= weightOf(list[i]);
+      if (draw < 0) {
+        index = i;
         break;
       }
     }
-
-    const chosen = currentList[chosenIdx];
+    const chosen = list[index];
     picked.push(chosen);
-    usedIds.add(chosen.id);
     usedChannels.add(chosen.channelId || chosen.channel);
-
-    const removeIdx = remaining.findIndex((v) => v.id === chosen.id);
-    if (removeIdx !== -1) remaining.splice(removeIdx, 1);
+    remaining.splice(remaining.indexOf(chosen), 1);
   }
 
-  return { videos: picked, consumedLaterIds };
+  return { videos: picked, laterShownIds };
 }

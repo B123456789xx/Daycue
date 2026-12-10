@@ -4,7 +4,7 @@ import {
   DEFAULT_SETTINGS,
   INITIAL_SHOWN_IDS,
   INITIAL_WATCHED_IDS,
-  mergeChannels,
+  sanitizeChannels,
   savedChannels,
 } from "./selection.js";
 
@@ -13,18 +13,57 @@ const DB_VERSION = 2;
 const STORE_NAME = "state";
 const STATE_KEY = "daycue_v4_state";
 
-export function getTodayString(date = new Date()) {
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, "0");
-  const d = String(date.getDate()).padStart(2, "0");
-  return `${y}-${m}-${d}`;
+const TIME_ZONE = "Europe/Berlin";
+const DAY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+const VIDEO_ID_PATTERN = /^[\w-]{11}$/;
+const MAX_LATER = 50;
+const MAX_DURATIONS = 3000;
+
+// ---------------------------------------------------------------------------------------------
+// Zeit: Tageswechsel, Sperrzeit und Wochentag richten sich immer nach deutscher Zeit
+// ---------------------------------------------------------------------------------------------
+
+const berlinFormat = new Intl.DateTimeFormat("en-CA", {
+  timeZone: TIME_ZONE,
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  hourCycle: "h23",
+  weekday: "short",
+});
+const WEEKDAY_INDEX = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+
+function berlinParts(date = new Date()) {
+  const parts = {};
+  for (const { type, value } of berlinFormat.formatToParts(date)) parts[type] = value;
+  return {
+    day: `${parts.year}-${parts.month}-${parts.day}`,
+    hour: Number(parts.hour) % 24,
+    weekday: WEEKDAY_INDEX[parts.weekday] ?? 0,
+  };
 }
 
-function getYesterdayString() {
-  const d = new Date();
-  d.setDate(d.getDate() - 1);
-  return getTodayString(d);
+export function getTodayString(date = new Date()) {
+  return berlinParts(date).day;
 }
+
+function dayToUtc(day) {
+  const [y, m, d] = day.split("-").map(Number);
+  return Date.UTC(y, m - 1, d);
+}
+
+function shiftDay(day, delta) {
+  return new Date(dayToUtc(day) + delta * 86400000).toISOString().slice(0, 10);
+}
+
+function daysBetween(from, to) {
+  return Math.round((dayToUtc(to) - dayToUtc(from)) / 86400000);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Speicher
+// ---------------------------------------------------------------------------------------------
 
 function openDB() {
   return new Promise((resolve, reject) => {
@@ -72,13 +111,65 @@ async function writeIDB(key, value) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Zustand
+// ---------------------------------------------------------------------------------------------
+
+const clampInt = (value, min, max, fallback) => {
+  const number = Number(value);
+  return Number.isFinite(number) ? Math.min(max, Math.max(min, Math.round(number))) : fallback;
+};
+
+const cleanIds = (list) => (Array.isArray(list) ? list.filter((id) => typeof id === "string" && VIDEO_ID_PATTERN.test(id)) : []);
+
+const cleanDays = (list) =>
+  Array.isArray(list) ? Array.from(new Set(list.filter((d) => typeof d === "string" && DAY_PATTERN.test(d)))).sort() : [];
+
+function cleanPicks(picks) {
+  if (!Array.isArray(picks) || picks.length !== 7) return [...DEFAULT_SETTINGS.picks];
+  return picks.map((value, index) => clampInt(value, 0, 10, DEFAULT_SETTINGS.picks[index]));
+}
+
+function cleanDurations(map) {
+  if (!map || typeof map !== "object") return {};
+  const entries = Object.entries(map).filter(([id, seconds]) => VIDEO_ID_PATTERN.test(id) && typeof seconds === "number" && seconds > 0);
+  return Object.fromEntries(entries.slice(-MAX_DURATIONS));
+}
+
+// Bereinigt die Merkliste (z. B. nach einem Backup-Import): gültige IDs, keine Doppelten, höchstens 50.
+export function normalizeLater(list) {
+  const seen = new Set();
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    if (!item || typeof item.id !== "string" || !VIDEO_ID_PATTERN.test(item.id) || seen.has(item.id)) continue;
+    seen.add(item.id);
+    const title = typeof item.title === "string" && item.title.trim() ? item.title : "Video";
+    const entry = {
+      id: item.id,
+      title,
+      originalTitle: typeof item.originalTitle === "string" && item.originalTitle ? item.originalTitle : title,
+      channelId: typeof item.channelId === "string" ? item.channelId : "",
+      channel: typeof item.channel === "string" ? item.channel : "",
+      published: Number.isFinite(item.published) ? item.published : null,
+      viewCount: Number.isFinite(item.viewCount) ? item.viewCount : null,
+      addedDay: typeof item.addedDay === "string" && DAY_PATTERN.test(item.addedDay) ? item.addedDay : "",
+    };
+    if (typeof item.duration === "number" && item.duration > 0) entry.duration = item.duration;
+    if (typeof item.lastShown === "string" && DAY_PATTERN.test(item.lastShown)) entry.lastShown = item.lastShown;
+    out.push(entry);
+    if (out.length >= MAX_LATER) break;
+  }
+  return out;
+}
+
 function createInitialState() {
   return {
     version: 4,
     theme: "dark",
     settings: {
       ...DEFAULT_SETTINGS,
-      channels: [...savedChannels],
+      picks: [...DEFAULT_SETTINGS.picks],
+      channels: savedChannels.map((c) => ({ ...c })),
     },
     quotaUnlockRequestAt: null,
     slate: null,
@@ -88,13 +179,14 @@ function createInitialState() {
       count: 0,
     },
     later: [],
+    durations: {},
+    feedCache: null,
     videoDetailsCache: {},
     shownIds: [...INITIAL_SHOWN_IDS],
     watchedIds: [...INITIAL_WATCHED_IDS],
     stats: {
       firstDay: "2026-11-25",
-      streak: 14,
-      lastActiveDay: getYesterdayString(),
+      relapses: [],
     },
   };
 }
@@ -117,31 +209,37 @@ export async function loadState() {
   }
 
   const today = getTodayString();
+  const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
   const merged = {
     ...base,
-    ...raw,
+    version: 4,
+    theme: raw.theme === "light" ? "light" : "dark",
     settings: {
-      ...base.settings,
-      ...(raw.settings || {}),
-      picks: Array.isArray(raw.settings?.picks) && raw.settings.picks.length === 7
-        ? raw.settings.picks
-        : [...DEFAULT_SETTINGS.picks],
-      channels: mergeChannels(raw.settings?.channels || []),
+      count: clampInt(rawSettings.count, 1, 10, DEFAULT_SETTINGS.count),
+      maxMinutes: clampInt(rawSettings.maxMinutes, 5, 240, DEFAULT_SETTINGS.maxMinutes),
+      cutoffHour: clampInt(rawSettings.cutoffHour, 0, 23, DEFAULT_SETTINGS.cutoffHour),
+      block: typeof rawSettings.block === "boolean" ? rawSettings.block : DEFAULT_SETTINGS.block,
+      picks: cleanPicks(rawSettings.picks),
+      // Gespeicherte Liste gilt: Entfernte Kanäle bleiben entfernt. Nur ohne Liste gibt es die Stammkanäle.
+      channels: Array.isArray(rawSettings.channels) ? sanitizeChannels(rawSettings.channels) : base.settings.channels,
     },
-    reshuffles:
-      raw.reshuffles && raw.reshuffles.day === today
-        ? raw.reshuffles
-        : { day: today, count: 0 },
-    later: Array.isArray(raw.later) ? raw.later : [],
+    quotaUnlockRequestAt: typeof raw.quotaUnlockRequestAt === "number" ? raw.quotaUnlockRequestAt : null,
+    slate: raw.slate && Array.isArray(raw.slate.videos) ? raw.slate : null,
+    picks: raw.picks && typeof raw.picks.day === "string" && Array.isArray(raw.picks.videos) ? raw.picks : null,
+    reshuffles: raw.reshuffles && raw.reshuffles.day === today ? raw.reshuffles : { day: today, count: 0 },
+    later: normalizeLater(raw.later),
+    durations: cleanDurations(raw.durations),
+    feedCache:
+      raw.feedCache && raw.feedCache.day === today && raw.feedCache.channels && typeof raw.feedCache.channels === "object"
+        ? raw.feedCache
+        : null,
     videoDetailsCache:
-      raw.videoDetailsCache && typeof raw.videoDetailsCache === "object"
-        ? raw.videoDetailsCache
-        : {},
-    shownIds: Array.from(new Set([...INITIAL_SHOWN_IDS, ...(Array.isArray(raw.shownIds) ? raw.shownIds : [])])),
-    watchedIds: Array.from(new Set([...INITIAL_WATCHED_IDS, ...(Array.isArray(raw.watchedIds) ? raw.watchedIds : [])])),
+      raw.videoDetailsCache && typeof raw.videoDetailsCache === "object" ? raw.videoDetailsCache : {},
+    shownIds: Array.from(new Set([...INITIAL_SHOWN_IDS, ...cleanIds(raw.shownIds)])),
+    watchedIds: Array.from(new Set([...INITIAL_WATCHED_IDS, ...cleanIds(raw.watchedIds)])),
     stats: {
-      ...base.stats,
-      ...(raw.stats || {}),
+      firstDay: DAY_PATTERN.test(raw.stats?.firstDay ?? "") ? raw.stats.firstDay : base.stats.firstDay,
+      relapses: cleanDays(raw.stats?.relapses),
     },
   };
 
@@ -159,10 +257,15 @@ export async function saveState(state) {
   return state;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Tageskontingent, Auswahl, Sperre
+// ---------------------------------------------------------------------------------------------
+
+// Erlaubte Videos heute. 0 = YouTube-freier Tag.
 export function getDailyQuota(settings, date = new Date()) {
-  const dayIdx = date.getDay(); // 0 = So, 1 = Mo, ..., 6 = Sa
-  const picksArray = Array.isArray(settings?.picks) ? settings.picks : DEFAULT_SETTINGS.picks;
-  return Math.max(1, Number(picksArray[dayIdx]) || 1);
+  const picks = Array.isArray(settings?.picks) ? settings.picks : DEFAULT_SETTINGS.picks;
+  const value = Number(picks[berlinParts(date).weekday]);
+  return Number.isFinite(value) ? Math.min(10, Math.max(0, Math.round(value))) : 1;
 }
 
 export function getRemainingReshuffles(state) {
@@ -171,46 +274,47 @@ export function getRemainingReshuffles(state) {
   return Math.max(0, 1 - (Number(state.reshuffles.count) || 0));
 }
 
-export function recordFocusDay(state) {
-  const today = getTodayString();
-  const yesterday = getYesterdayString();
-  if (!state.stats) {
-    state.stats = { firstDay: today, streak: 1, lastActiveDay: today };
-    return;
-  }
-  if (state.stats.lastActiveDay === today) return;
-  if (state.stats.lastActiveDay === yesterday) {
-    state.stats.streak = (Number(state.stats.streak) || 0) + 1;
-  } else {
-    state.stats.streak = 1;
-  }
-  state.stats.lastActiveDay = today;
+export function getTodayPicks(state) {
+  const picks = state?.picks;
+  return picks && picks.day === getTodayString() && Array.isArray(picks.videos) ? picks.videos : [];
 }
 
 export function isDayLocked(state) {
-  const today = getTodayString();
-  const nowHour = new Date().getHours();
   const cutoff = Number(state.settings?.cutoffHour ?? 21);
 
-  if (state.settings?.block && nowHour >= cutoff) {
+  if (state.settings?.block && berlinParts().hour >= cutoff) {
     return { locked: true, reason: `Sperrzeit ab ${cutoff}:00 Uhr erreicht.` };
   }
 
-  const todayPicks =
-    state.picks && state.picks.day === today && Array.isArray(state.picks.videos)
-      ? state.picks.videos
-      : [];
   const quota = getDailyQuota(state.settings);
-
-  if (state.settings?.block && todayPicks.length >= quota) {
+  if (state.settings?.block && getTodayPicks(state).length >= quota) {
+    if (quota === 0) return { locked: true, reason: "Heute ist ein YouTube-freier Tag." };
     return {
       locked: true,
-      reason:
-        quota === 1
-          ? "Dein Tagesvideo für heute wurde bereits gewählt."
-          : `Deine ${quota} Videos für heute wurden bereits gewählt.`,
+      reason: quota === 1 ? "Dein Tagesvideo für heute wurde bereits gewählt." : `Deine ${quota} Videos für heute wurden bereits gewählt.`,
     };
   }
 
   return { locked: false, reason: "" };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Streak & Rückfälle
+// ---------------------------------------------------------------------------------------------
+
+// Tage seit dem Start bzw. seit dem letzten Rückfall (der Tag nach dem Rückfall ist Tag 1).
+export function getStreak(state, today = getTodayString()) {
+  const relapses = cleanDays(state.stats?.relapses).filter((day) => day <= today);
+  const last = relapses[relapses.length - 1];
+  const start = last ? shiftDay(last, 1) : state.stats?.firstDay || today;
+  return Math.max(0, daysBetween(start, today) + 1);
+}
+
+export function hasRelapsedToday(state) {
+  return Array.isArray(state.stats?.relapses) && state.stats.relapses.includes(getTodayString());
+}
+
+export function reportRelapse(state) {
+  if (!state.stats) state.stats = { firstDay: getTodayString(), relapses: [] };
+  state.stats.relapses = cleanDays([...(state.stats.relapses ?? []), getTodayString()]);
 }

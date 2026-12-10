@@ -49,7 +49,11 @@ dem Desktop in YouTube auf der Kanalseite unter der Beschreibung (*Mehr → Kana
   trotzdem ausfallen. **Besonders Kanalseiten (für @Name und Links ohne `/channel/UC…`) scheitern oft**, weil YouTube
   EU-Besuchern dort eine Cookie-Abfrage statt der Seite zeigt. Wer das dauerhaft loswerden will, richtet den eigenen Proxy ein
   (nächster Abschnitt).
-- DayCue lädt pro Tag nur so viele Kanäle, wie für die Auswahl nötig sind, und merkt sich die Feeds bis zum Tagesende.
+- **Ladezeit:** DayCue lädt pro Tag nur so viele Kanäle, wie für die Auswahl nötig sind (mehrere gleichzeitig, es wird nicht
+  auf Nachzügler gewartet), und merkt sich die Feeds bis zum Tagesende. Außerdem merkt sich die App 6 Stunden lang, welcher Proxy
+  schnell war, und fragt den als Ersten. Antwortet bei den ersten 8 Kanälen gar nichts, bricht sie mit einer Meldung ab, statt
+  minutenlang weiterzuprobieren. Die öffentlichen Proxys sind der Engpass: Mit dem eigenen Proxy (oben) lädt die Auswahl in
+  etwa 1 bis 2 Sekunden.
 - Like/Dislike-Zahlen stammen von *Return YouTube Dislike* und sind Schätzungen.
 - Der Streak und die Sperre sind Selbstverpflichtung: Wer die Website-Daten löscht, setzt alles zurück.
 
