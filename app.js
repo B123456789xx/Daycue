@@ -534,6 +534,7 @@ function handlePickVideo(video) {
 
   // Alles Sichtbare sofort, noch im Klick-Ereignis (so darf der Player automatisch starten).
   showVideoInPlayer(video, true);
+  $("player-section").scrollIntoView({ behavior: "smooth", block: "start" });
   renderVideos();
   updateLockAndSlateVisibility();
   updateStatsFooter();
@@ -577,18 +578,74 @@ const scrubber = $("ctrl-scrubber");
 const timeCurEl = $("ctrl-time-current");
 const timeTotEl = $("ctrl-time-total");
 const btnMute = $("ctrl-mute");
+const volumeSlider = $("ctrl-volume");
+const btnCaptions = $("ctrl-captions");
+const btnSettings = $("ctrl-settings");
+const btnSkip = $("ctrl-skip");
+const playerMenu = $("player-menu");
+const playerToast = $("player-toast");
+const segmentsEl = $("ctrl-segments");
 const ytOrigins = new Set(["https://www.youtube-nocookie.com", "https://www.youtube.com"]);
+
+// YouTube wählt die Qualität nach der Größe des Rahmens (der Befehl setPlaybackQuality wird ignoriert).
+// Deshalb wird der Rahmen in der gewünschten Auflösung gezeichnet und auf die sichtbare Größe verkleinert.
+const QUALITY_SIZES = { auto: null, 1080: [1920, 1080], 720: [1280, 720], 480: [854, 480], 360: [640, 360] };
+const QUALITY_LABELS = [["auto", "Auto"], ["1080", "1080p"], ["720", "720p"], ["480", "480p"], ["360", "360p"]];
+const RATES = [0.75, 1, 1.25, 1.5, 1.75, 2];
+const SPONSOR_CATEGORIES = { sponsor: "Sponsor", selfpromo: "Eigenwerbung", interaction: "Abo-Aufruf" };
+const PLAYER_PREFS_KEY = "daycue-player";
 
 let ytDuration = 0;
 let ytCurrentTime = 0;
 let ytPlaying = false;
+let ytEverPlayed = false;
 let ytMuted = false;
+let ytVolume = 100;
+let ytRate = 1;
+let ytReady = false;
 let isScrubbing = false;
 let handshakeTimer = null;
+let autoplayCheckTimer = null;
+let toastTimer = null;
 let activeVideoId = null;
 let loadedEmbedId = null;
+let captionTracks = [];
+let sponsorSegments = [];
+let sponsorAllowed = null; // Abschnitt, in den du selbst gesprungen bist: wird dann nicht übersprungen
+let lastSkipAt = 0;
+let lastPlayerState = null;
+const playerPrefs = loadPlayerPrefs();
+
+function loadPlayerPrefs() {
+  const defaults = { volume: 100, muted: false, captions: false, captionLang: null, rate: 1, quality: "auto", sponsorSkip: true };
+  try {
+    const raw = JSON.parse(localStorage.getItem(PLAYER_PREFS_KEY) || "{}");
+    const prefs = { ...defaults, ...raw };
+    if (!(prefs.quality in QUALITY_SIZES)) prefs.quality = "auto";
+    if (!RATES.includes(prefs.rate)) prefs.rate = 1;
+    prefs.volume = Math.max(0, Math.min(100, Number(prefs.volume) || 0));
+    return prefs;
+  } catch {
+    return defaults;
+  }
+}
+
+function savePlayerPrefs() {
+  try {
+    localStorage.setItem(PLAYER_PREFS_KEY, JSON.stringify(playerPrefs));
+  } catch {}
+}
+
+let chromeMaskTimer = null;
+// Deckt YouTubes kurz eingeblendete Titel- und Empfehlungsleisten ab (siehe .yt-chrome-awake in app.css).
+function maskYoutubeChrome(ms = 4500) {
+  frameWrap.classList.add("yt-chrome-awake");
+  clearTimeout(chromeMaskTimer);
+  chromeMaskTimer = setTimeout(() => frameWrap.classList.remove("yt-chrome-awake"), ms);
+}
 
 function sendYtCommand(func, args = []) {
+  maskYoutubeChrome();
   try {
     ytIframe.contentWindow?.postMessage(JSON.stringify({ event: "command", func, args }), "*");
   } catch {}
@@ -603,14 +660,247 @@ function updateScrubberUI() {
     }
   }
   btnPlayPause.textContent = ytPlaying ? "❚❚" : "▶";
-  btnMute.textContent = ytMuted ? "🔇" : "🔊";
+  const silent = ytMuted || ytVolume === 0;
+  btnMute.textContent = silent ? "🔇" : ytVolume < 50 ? "🔉" : "🔊";
+  if (document.activeElement !== volumeSlider) volumeSlider.value = String(silent ? 0 : ytVolume);
+  btnCaptions.setAttribute("aria-pressed", String(playerPrefs.captions));
 }
 
-function resetPlayerControlState(initialDuration = 0) {
+function showPlayerToast(text, ms = 2200) {
+  playerToast.textContent = text;
+  playerToast.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => playerToast.classList.add("hidden"), ms);
+}
+
+function showShield(title, sub) {
+  $("player-shield-title").textContent = title;
+  $("player-shield-sub").textContent = sub;
+  shieldOverlay.classList.remove("hidden");
+}
+
+// Rahmengröße für die gewählte Qualität setzen und auf die sichtbare Fläche einpassen.
+function applyFrameSize() {
+  const size = QUALITY_SIZES[playerPrefs.quality];
+  if (!size) {
+    Object.assign(ytIframe.style, { width: "", height: "", transform: "", left: "", top: "" });
+    return;
+  }
+  const [w, h] = size;
+  const boxW = frameWrap.clientWidth || w;
+  const boxH = frameWrap.clientHeight || h;
+  const scale = Math.min(boxW / w, boxH / h);
+  Object.assign(ytIframe.style, {
+    width: `${w}px`,
+    height: `${h}px`,
+    transform: `scale(${scale})`,
+    left: `${(boxW - w * scale) / 2}px`,
+    top: `${(boxH - h * scale) / 2}px`,
+  });
+}
+
+// --- Untertitel ---------------------------------------------------------------------------------
+
+function pickCaptionTrack() {
+  if (!captionTracks.length) return null;
+  const wanted = [playerPrefs.captionLang, "de", "en"].filter(Boolean);
+  for (const code of wanted) {
+    const hit = captionTracks.find((t) => t.languageCode === code) || captionTracks.find((t) => t.languageCode?.split("-")[0] === code.split("-")[0]);
+    if (hit) return hit;
+  }
+  return captionTracks[0];
+}
+
+function applyCaptions() {
+  if (playerPrefs.captions) {
+    sendYtCommand("loadModule", ["captions"]);
+    const track = pickCaptionTrack();
+    if (track) sendYtCommand("setOption", ["captions", "track", { languageCode: track.languageCode }]);
+  } else {
+    sendYtCommand("unloadModule", ["captions"]);
+    sendYtCommand("unloadModule", ["cc"]);
+  }
+}
+
+function setCaptions(on, lang) {
+  playerPrefs.captions = on;
+  if (lang) playerPrefs.captionLang = lang;
+  savePlayerPrefs();
+  applyCaptions();
+  if (on && ytReady && !captionTracks.length) showPlayerToast("Für dieses Video gibt es keine Untertitel");
+  updateScrubberUI();
+  renderPlayerMenu();
+}
+
+// --- Werbung im Video (SponsorBlock) ------------------------------------------------------------
+// Bezahlte Abschnitte im Video selbst kennt YouTube nicht; die Community-Datenbank SponsorBlock schon.
+// Abgefragt wird nur ein 4-stelliger Hash-Anfang der Video-ID, SponsorBlock erfährt also nicht, welches Video läuft.
+
+async function loadSponsorSegments(videoId) {
+  sponsorSegments = [];
+  sponsorAllowed = null;
+  renderSegmentMarks();
+  try {
+    const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(videoId));
+    const prefix = [...new Uint8Array(hash)].slice(0, 2).map((b) => b.toString(16).padStart(2, "0")).join("");
+    const categories = encodeURIComponent(JSON.stringify(Object.keys(SPONSOR_CATEGORIES)));
+    const response = await fetch(`https://sponsor.ajay.app/api/skipSegments/${prefix}?categories=${categories}`, {
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!response.ok) return;
+    const list = await response.json();
+    const entry = Array.isArray(list) ? list.find((v) => v.videoID === videoId) : null;
+    if (activeVideoId !== videoId || !entry) return;
+    sponsorSegments = (entry.segments || [])
+      .filter((seg) => seg.actionType === "skip" && Array.isArray(seg.segment) && seg.segment[1] - seg.segment[0] >= 1)
+      .map((seg) => ({ id: seg.UUID, start: seg.segment[0], end: seg.segment[1], category: seg.category }))
+      .sort((x, y) => x.start - y.start);
+    renderSegmentMarks();
+    renderPlayerMenu();
+  } catch {}
+}
+
+function renderSegmentMarks() {
+  const total = ytDuration || 0;
+  segmentsEl.replaceChildren(
+    ...(total > 0 ? sponsorSegments : []).map((seg) => {
+      const mark = el("span");
+      mark.style.left = `${(seg.start / total) * 100}%`;
+      mark.style.width = `${Math.max(0.4, ((seg.end - seg.start) / total) * 100)}%`;
+      return mark;
+    })
+  );
+}
+
+function currentSponsorSegment() {
+  return sponsorSegments.find((seg) => ytCurrentTime >= seg.start && ytCurrentTime < seg.end - 0.4) || null;
+}
+
+function skipSegment(seg, automatic) {
+  lastSkipAt = Date.now();
+  ytCurrentTime = seg.end;
+  sendYtCommand("seekTo", [seg.end, true]);
+  btnSkip.classList.add("hidden");
+  const label = SPONSOR_CATEGORIES[seg.category] || "Werbung";
+  showPlayerToast(`${label} ${automatic ? "automatisch " : ""}übersprungen (${formatDuration(Math.round(seg.end - seg.start))})`);
+}
+
+function checkSponsorSegments() {
+  const seg = currentSponsorSegment();
+  if (sponsorAllowed && seg?.id !== sponsorAllowed) sponsorAllowed = null;
+  if (!seg || !ytPlaying || seg.id === sponsorAllowed) {
+    btnSkip.classList.add("hidden");
+    return;
+  }
+  if (playerPrefs.sponsorSkip) {
+    if (Date.now() - lastSkipAt > 1200) skipSegment(seg, true);
+  } else {
+    btnSkip.textContent = `${SPONSOR_CATEGORIES[seg.category] || "Werbung"} überspringen ›`;
+    btnSkip.classList.remove("hidden");
+  }
+}
+
+// --- Einstellungsmenü ---------------------------------------------------------------------------
+
+function menuButtons(container, items) {
+  container.replaceChildren(
+    ...items.map(([label, pressed, onClick]) => {
+      const button = el("button", "", label);
+      button.type = "button";
+      button.setAttribute("aria-pressed", String(pressed));
+      button.addEventListener("click", (event) => {
+        event.stopPropagation();
+        onClick();
+      });
+      return button;
+    })
+  );
+}
+
+function renderPlayerMenu() {
+  const captionItems = [["Aus", !playerPrefs.captions, () => setCaptions(false)]];
+  const active = playerPrefs.captions ? pickCaptionTrack() : null;
+  for (const track of captionTracks) {
+    const label = (track.displayName || track.languageName || track.languageCode).replace(/ \(automatisch erzeugt\)/i, " (auto)");
+    captionItems.push([label, active?.languageCode === track.languageCode, () => setCaptions(true, track.languageCode)]);
+  }
+  if (!captionTracks.length) captionItems.push(["An", playerPrefs.captions, () => setCaptions(true)]);
+  menuButtons($("menu-captions"), captionItems);
+
+  menuButtons(
+    $("menu-quality"),
+    QUALITY_LABELS.map(([key, label]) => [label, playerPrefs.quality === key, () => setQuality(key)])
+  );
+  menuButtons(
+    $("menu-rate"),
+    RATES.map((rate) => [`${rate.toLocaleString("de-DE")}×`, ytRate === rate, () => setRate(rate)])
+  );
+
+  const found = sponsorSegments.length;
+  menuButtons($("menu-sponsor"), [
+    ["Automatisch überspringen", playerPrefs.sponsorSkip, () => setSponsorSkip(true)],
+    ["Nur Knopf zeigen", !playerPrefs.sponsorSkip, () => setSponsorSkip(false)],
+  ]);
+  const note = el(
+    "span",
+    "player-menu-note",
+    found ? `${found} Abschnitt${found === 1 ? "" : "e"} in diesem Video (gelb auf der Zeitleiste)` : "In diesem Video sind keine Sponsor-Abschnitte bekannt."
+  );
+  $("menu-sponsor").append(note);
+}
+
+function setRate(rate) {
+  playerPrefs.rate = rate;
+  ytRate = rate;
+  savePlayerPrefs();
+  sendYtCommand("setPlaybackRate", [rate]);
+  renderPlayerMenu();
+}
+
+function setSponsorSkip(on) {
+  playerPrefs.sponsorSkip = on;
+  savePlayerPrefs();
+  renderPlayerMenu();
+  checkSponsorSegments();
+}
+
+function setQuality(key) {
+  if (playerPrefs.quality === key) return;
+  playerPrefs.quality = key;
+  savePlayerPrefs();
+  renderPlayerMenu();
+  applyFrameSize();
+  // YouTube übernimmt eine neue Rahmengröße nicht zuverlässig im laufenden Video: an gleicher Stelle neu laden.
+  const video = getTodayPicks(appState).find((v) => v.id === activeVideoId);
+  if (video) reloadEmbed(video, ytPlaying, Math.floor(ytCurrentTime));
+  showPlayerToast(key === "auto" ? "Qualität: automatisch" : `Qualität: ${key}p (falls das Video sie hat)`);
+}
+
+function setMenuOpen(open) {
+  playerMenu.classList.toggle("hidden", !open);
+  btnSettings.setAttribute("aria-expanded", String(open));
+  if (open) renderPlayerMenu();
+}
+
+// Alles, was YouTube beim Laden zurücksetzt, nach jedem (Neu-)Start wieder anwenden.
+function applyPlayerPrefs() {
+  sendYtCommand("setVolume", [playerPrefs.volume]);
+  sendYtCommand(playerPrefs.muted ? "mute" : "unMute");
+  ytVolume = playerPrefs.volume;
+  ytMuted = playerPrefs.muted;
+  if (playerPrefs.rate !== 1) sendYtCommand("setPlaybackRate", [playerPrefs.rate]);
+  applyCaptions();
+  updateScrubberUI();
+}
+
+function resetPlayerControlState(initialDuration = 0, startAt = 0) {
   ytDuration = initialDuration || 0;
-  ytCurrentTime = 0;
+  ytCurrentTime = startAt;
   ytPlaying = false;
+  ytEverPlayed = false;
+  ytReady = false;
   isScrubbing = false;
+  btnSkip.classList.add("hidden");
   scrubber.value = "0";
   updateScrubberUI();
 }
@@ -641,39 +931,71 @@ function handleYtMessage(event) {
     }
   }
   if (!data || typeof data !== "object") return;
-  if (handshakeTimer && (data.event === "initialDelivery" || data.event === "infoDelivery")) {
+  if (handshakeTimer && (data.event === "initialDelivery" || data.event === "infoDelivery" || data.event === "onReady")) {
     clearInterval(handshakeTimer);
     handshakeTimer = null;
+  }
+  if (data.event === "onReady" && !ytReady) {
+    ytReady = true;
+    applyPlayerPrefs();
   }
 
   const info = data.info;
   if (!info || typeof info !== "object") return;
-  if (typeof info.duration === "number" && info.duration > 0) ytDuration = info.duration;
-  if (typeof info.currentTime === "number" && info.currentTime >= 0) ytCurrentTime = info.currentTime;
+  if (typeof info.duration === "number" && info.duration > 0 && info.duration !== ytDuration) {
+    ytDuration = info.duration;
+    renderSegmentMarks();
+  }
+  if (typeof info.currentTime === "number" && info.currentTime >= 0 && Date.now() - lastSkipAt > 800) ytCurrentTime = info.currentTime;
   if (typeof info.muted === "boolean") ytMuted = info.muted;
+  if (typeof info.volume === "number") ytVolume = info.volume;
+  if (typeof info.playbackRate === "number") ytRate = info.playbackRate;
+  if (info.captions && Array.isArray(info.captions.tracklist)) {
+    captionTracks = info.captions.tracklist.filter((t) => t && t.languageCode);
+    if (!playerMenu.classList.contains("hidden")) renderPlayerMenu();
+  }
 
   if (typeof info.playerState === "number") {
     const state = info.playerState;
+    if (state !== lastPlayerState) maskYoutubeChrome();
+    lastPlayerState = state;
     if (state === 1 || state === 2 || state === 0) {
       ytPlaying = state === 1;
-      // Ab dem Start übernehmen DayCue-Schutzschirm & eigene Leiste komplett
-      touchShield.classList.remove("hidden");
       customControls.classList.remove("hidden");
       if (state === 1) {
+        ytEverPlayed = true;
+        clearTimeout(autoplayCheckTimer);
         shieldOverlay.classList.add("hidden");
+      } else if (state === 2) {
+        showShield("Video pausiert", "Klicken zum Weiterspielen");
       } else {
-        $("player-shield-title").textContent = state === 2 ? "Video pausiert" : "Video beendet";
-        $("player-shield-sub").textContent = state === 2 ? "Klicken zum Weiterspielen" : "Noch einmal ansehen";
-        shieldOverlay.classList.remove("hidden");
+        // Ende: Der Schirm verdeckt YouTubes Endbildschirm mit weiteren Videos vollständig.
+        showShield("Video beendet", "Noch einmal ansehen");
       }
     }
   }
+  checkSponsorSegments();
   updateScrubberUI();
 }
 
-function embedUrl(videoId, autoplay) {
-  const origin = window.location.origin && window.location.origin !== "null" ? `&origin=${encodeURIComponent(window.location.origin)}` : "";
-  return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?autoplay=${autoplay ? 1 : 0}&controls=0&disablekb=1&fs=0&rel=0&modestbranding=1&iv_load_policy=3&playsinline=1&enablejsapi=1${origin}`;
+function embedUrl(videoId, autoplay, startAt = 0) {
+  const params = new URLSearchParams({
+    autoplay: autoplay ? "1" : "0",
+    controls: "0",
+    disablekb: "1",
+    fs: "0",
+    rel: "0",
+    modestbranding: "1",
+    iv_load_policy: "3",
+    playsinline: "1",
+    enablejsapi: "1",
+    hl: "de",
+    cc_lang_pref: playerPrefs.captionLang || "de",
+  });
+  if (playerPrefs.captions) params.set("cc_load_policy", "1");
+  if (startAt > 0) params.set("start", String(startAt));
+  if (window.location.origin && window.location.origin !== "null") params.set("origin", window.location.origin);
+  return `https://www.youtube-nocookie.com/embed/${encodeURIComponent(videoId)}?${params}`;
 }
 
 function setPlayerMeta(video, details) {
@@ -700,8 +1022,32 @@ function setPlayerMeta(video, details) {
   }
 }
 
+function reloadEmbed(video, autoplay, startAt = 0) {
+  loadedEmbedId = video.id;
+  captionTracks = [];
+  resetPlayerControlState(video.duration || 0, startAt);
+  // Der Schutzschirm liegt ab sofort über dem Rahmen, auch während YouTube noch lädt.
+  touchShield.classList.remove("hidden");
+  customControls.classList.remove("hidden");
+  shieldOverlay.classList.add("hidden");
+  applyFrameSize();
+  maskYoutubeChrome(6000);
+  ytIframe.src = embedUrl(video.id, autoplay, startAt);
+  startYoutubeHandshake();
+  clearTimeout(autoplayCheckTimer);
+  if (autoplay) {
+    // Blockiert der Browser den automatischen Start, erscheint ein eigener Startknopf statt YouTubes Vorschaubild.
+    autoplayCheckTimer = setTimeout(() => {
+      if (!ytPlaying && activeVideoId === video.id) showShield("Bereit", "Klicken zum Abspielen");
+    }, 3500);
+  } else {
+    showShield(startAt > 0 ? "Video pausiert" : "Bereit", startAt > 0 ? "Klicken zum Weiterspielen" : "Klicken zum Abspielen");
+  }
+}
+
 // Zeigt das Video an. Lädt den Player nur neu, wenn ein anderes Video dran ist.
 function showVideoInPlayer(video, autoplay) {
+  const changed = activeVideoId !== video.id;
   activeVideoId = video.id;
   const cached = appState.videoDetailsCache?.[video.id];
   setPlayerMeta(video, cached ?? null);
@@ -709,14 +1055,9 @@ function showVideoInPlayer(video, autoplay) {
   if (loadedEmbedId === video.id) {
     if (autoplay) sendYtCommand("playVideo");
   } else {
-    loadedEmbedId = video.id;
-    touchShield.classList.add("hidden");
-    shieldOverlay.classList.add("hidden");
-    customControls.classList.add("hidden");
-    resetPlayerControlState(video.duration || 0);
-    ytIframe.src = embedUrl(video.id, autoplay);
-    startYoutubeHandshake();
+    reloadEmbed(video, autoplay);
   }
+  if (changed) void loadSponsorSegments(video.id);
   $("player-section").classList.remove("hidden");
   renderPickTabs();
 }
@@ -760,19 +1101,24 @@ function bindPlayerEvents() {
   });
   window.addEventListener("message", handleYtMessage);
 
-  const togglePlayPause = () => {
-    if (ytPlaying) {
-      sendYtCommand("pauseVideo");
-    } else {
-      shieldOverlay.classList.add("hidden");
-      sendYtCommand("playVideo");
-    }
+  const play = () => {
+    shieldOverlay.classList.add("hidden");
+    if (ytDuration > 0 && ytCurrentTime >= ytDuration - 1) sendYtCommand("seekTo", [0, true]);
+    sendYtCommand("playVideo");
   };
-  touchShield.addEventListener("click", togglePlayPause);
+  const togglePlayPause = () => {
+    if (ytPlaying) sendYtCommand("pauseVideo");
+    else play();
+  };
+  touchShield.addEventListener("click", () => {
+    if (!playerMenu.classList.contains("hidden")) setMenuOpen(false);
+    else togglePlayPause();
+  });
+  touchShield.addEventListener("dblclick", () => btnFullscreen.click());
   btnPlayPause.addEventListener("click", togglePlayPause);
   shieldOverlay.addEventListener("click", () => {
-    shieldOverlay.classList.add("hidden");
-    sendYtCommand("playVideo");
+    setMenuOpen(false);
+    play();
   });
 
   scrubber.addEventListener("input", () => {
@@ -782,17 +1128,34 @@ function bindPlayerEvents() {
     }
   });
   scrubber.addEventListener("change", () => {
-    if (ytDuration > 0) {
-      ytCurrentTime = (Number(scrubber.value) / 1000) * ytDuration;
-      sendYtCommand("seekTo", [ytCurrentTime, true]);
-    }
+    if (ytDuration > 0) seekTo((Number(scrubber.value) / 1000) * ytDuration);
     isScrubbing = false;
   });
 
-  btnMute.addEventListener("click", () => {
-    sendYtCommand(ytMuted ? "unMute" : "mute");
-    ytMuted = !ytMuted;
+  btnMute.addEventListener("click", toggleMute);
+  volumeSlider.addEventListener("input", () => {
+    const volume = Number(volumeSlider.value);
+    ytVolume = volume;
+    ytMuted = volume === 0;
+    playerPrefs.volume = volume;
+    playerPrefs.muted = volume === 0;
+    savePlayerPrefs();
+    sendYtCommand("setVolume", [volume]);
+    sendYtCommand(volume === 0 ? "mute" : "unMute");
     updateScrubberUI();
+  });
+
+  btnCaptions.addEventListener("click", () => setCaptions(!playerPrefs.captions));
+  btnSettings.addEventListener("click", () => setMenuOpen(playerMenu.classList.contains("hidden")));
+  btnSkip.addEventListener("click", () => {
+    const seg = currentSponsorSegment();
+    if (seg) skipSegment(seg, false);
+  });
+  playerMenu.addEventListener("click", (event) => event.stopPropagation());
+  document.addEventListener("click", (event) => {
+    if (!playerMenu.classList.contains("hidden") && !playerMenu.contains(event.target) && event.target !== btnSettings) {
+      setMenuOpen(false);
+    }
   });
 
   // iPhones erlauben Vollbild nur für Video-Elemente, dort wäre der Knopf wirkungslos.
@@ -805,6 +1168,70 @@ function bindPlayerEvents() {
       else frameWrap.requestFullscreen().catch(() => {});
     });
   }
+  new ResizeObserver(() => applyFrameSize()).observe(frameWrap);
+
+  // Tastatur wie gewohnt: Leertaste/K Pause, ←/→ 10 s, ↑/↓ Lautstärke, M Ton, C Untertitel, F Vollbild.
+  document.addEventListener("keydown", (event) => {
+    if ($("player-section").classList.contains("hidden") || !ytIframe.getAttribute("src")) return;
+    if (event.metaKey || event.ctrlKey || event.altKey) return;
+    const target = event.target;
+    if (target?.closest?.("input:not([type=range]), textarea, select, dialog[open], [contenteditable]")) return;
+    const key = event.key.toLowerCase();
+    const actions = {
+      " ": togglePlayPause,
+      k: togglePlayPause,
+      arrowleft: () => seekTo(Math.max(0, ytCurrentTime - 10)),
+      arrowright: () => seekTo(Math.min(ytDuration || Infinity, ytCurrentTime + 10)),
+      arrowup: () => changeVolume(10),
+      arrowdown: () => changeVolume(-10),
+      m: toggleMute,
+      c: () => setCaptions(!playerPrefs.captions),
+      f: () => btnFullscreen.click(),
+      escape: () => setMenuOpen(false),
+    };
+    const action = actions[key];
+    if (!action) return;
+    if (target?.type === "range" && key.startsWith("arrow")) return;
+    if (key === " " && target?.closest?.("button")) return;
+    event.preventDefault();
+    action();
+  });
+}
+
+function seekTo(seconds) {
+  ytCurrentTime = seconds;
+  // Wer selbst in einen Sponsor-Abschnitt springt, will ihn wohl sehen: dieser wird dann nicht übersprungen.
+  sponsorAllowed = currentSponsorSegment()?.id ?? null;
+  lastSkipAt = Date.now();
+  sendYtCommand("seekTo", [seconds, true]);
+  updateScrubberUI();
+}
+
+function toggleMute() {
+  const mute = !(ytMuted || ytVolume === 0);
+  if (!mute && ytVolume === 0) {
+    ytVolume = 50;
+    sendYtCommand("setVolume", [50]);
+  }
+  sendYtCommand(mute ? "mute" : "unMute");
+  ytMuted = mute;
+  playerPrefs.muted = mute;
+  playerPrefs.volume = ytVolume;
+  savePlayerPrefs();
+  updateScrubberUI();
+}
+
+function changeVolume(delta) {
+  const volume = Math.max(0, Math.min(100, (ytMuted ? 0 : ytVolume) + delta));
+  ytVolume = volume;
+  ytMuted = volume === 0;
+  playerPrefs.volume = volume;
+  playerPrefs.muted = volume === 0;
+  savePlayerPrefs();
+  sendYtCommand("setVolume", [volume]);
+  sendYtCommand(volume === 0 ? "mute" : "unMute");
+  showPlayerToast(`Lautstärke ${volume} %`, 900);
+  updateScrubberUI();
 }
 
 // ---------------------------------------------------------------------------------------------

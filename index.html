@@ -55,16 +55,19 @@
       <!-- Aktives Tagesvideo: Cleane abgerundete Seamless-Box -->
       <section id="player-section" class="player-seamless-box hidden" aria-label="Gewähltes Video">
         <div class="player-frame-wrap" id="player-frame-wrap">
+          <!-- Der YouTube-Rahmen ist komplett unklickbar (pointer-events: none, kein Tab-Fokus). Ohne allow-popups und
+               allow-top-navigation kann er außerdem weder neue Fenster öffnen noch die Seite zu YouTube umleiten. -->
           <iframe
             id="yt-player"
             title="DayCue Videoplayer"
             src=""
+            tabindex="-1"
             sandbox="allow-scripts allow-same-origin"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowfullscreen
+            allow="autoplay; encrypted-media"
+            referrerpolicy="strict-origin-when-cross-origin"
           ></iframe>
 
-          <!-- Fängt ab Spielstart jede Mausbewegung, jeden Scroll & Klick ab, damit "Weitere Videos" nie aufgeht -->
+          <!-- Liegt ab dem Laden über dem ganzen Video: Klick = Pause/Weiter, nichts erreicht YouTube -->
           <div id="player-touch-shield" class="player-touch-shield hidden" aria-label="Video pausieren oder fortsetzen"></div>
 
           <!-- Verdeckt beim Pausieren und am Ende komplett "Weitere Videos" & Empfehlungen -->
@@ -73,22 +76,54 @@
             <span class="shield-sub" id="player-shield-sub">Klicken zum Weiterspielen</span>
           </button>
 
+          <!-- Kurzer Hinweis, z. B. „Sponsor übersprungen“ -->
+          <div id="player-toast" class="player-toast hidden" role="status" aria-live="polite"></div>
+
+          <!-- Einstellungsmenü des DayCue-Players -->
+          <div id="player-menu" class="player-menu hidden" role="dialog" aria-label="Player-Einstellungen">
+            <div class="player-menu-row">
+              <span class="player-menu-label">Untertitel</span>
+              <div id="menu-captions" class="player-menu-options"></div>
+            </div>
+            <div class="player-menu-row">
+              <span class="player-menu-label">Qualität</span>
+              <div id="menu-quality" class="player-menu-options"></div>
+            </div>
+            <div class="player-menu-row">
+              <span class="player-menu-label">Tempo</span>
+              <div id="menu-rate" class="player-menu-options"></div>
+            </div>
+            <div class="player-menu-row">
+              <span class="player-menu-label">Werbung im Video</span>
+              <div id="menu-sponsor" class="player-menu-options"></div>
+            </div>
+          </div>
+
           <!-- Eigene ablenkungsfreie DayCue-Steuerleiste (kein YouTube-Button, keine Empfehlungen) -->
           <div id="player-custom-controls" class="player-custom-controls hidden">
             <button id="ctrl-play-pause" class="ctrl-btn" type="button" aria-label="Abspielen oder Pausieren">❚❚</button>
             <span id="ctrl-time-current" class="ctrl-time">0:00</span>
-            <input
-              id="ctrl-scrubber"
-              class="ctrl-scrubber"
-              type="range"
-              min="0"
-              max="1000"
-              value="0"
-              step="1"
-              aria-label="Videoposition"
-            />
-            <span id="ctrl-time-total" class="ctrl-time">0:00</span>
-            <button id="ctrl-mute" class="ctrl-btn" type="button" aria-label="Ton an/aus">🔊</button>
+            <div class="ctrl-scrubber-wrap">
+              <div id="ctrl-segments" class="ctrl-segments" aria-hidden="true"></div>
+              <input
+                id="ctrl-scrubber"
+                class="ctrl-scrubber"
+                type="range"
+                min="0"
+                max="1000"
+                value="0"
+                step="1"
+                aria-label="Videoposition"
+              />
+            </div>
+            <span id="ctrl-time-total" class="ctrl-time ctrl-time-total">0:00</span>
+            <button id="ctrl-skip" class="ctrl-btn ctrl-skip hidden" type="button">Überspringen ›</button>
+            <div class="ctrl-volume">
+              <button id="ctrl-mute" class="ctrl-btn" type="button" aria-label="Ton an/aus">🔊</button>
+              <input id="ctrl-volume" class="ctrl-volume-slider" type="range" min="0" max="100" step="1" value="100" aria-label="Lautstärke" />
+            </div>
+            <button id="ctrl-captions" class="ctrl-btn ctrl-text-btn" type="button" aria-label="Untertitel an/aus" aria-pressed="false">UT</button>
+            <button id="ctrl-settings" class="ctrl-btn" type="button" aria-label="Qualität, Tempo, Untertitel" aria-expanded="false">⚙</button>
             <button id="ctrl-fullscreen" class="ctrl-btn" type="button" aria-label="Vollbild">⛶</button>
           </div>
         </div>

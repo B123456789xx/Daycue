@@ -9,6 +9,21 @@
 - **Neue Stammkanäle für alle Geräte:** Ein in `selection.js` ergänzter Kanal erscheint beim nächsten Öffnen überall; entfernte
   Kanäle bleiben entfernt. Kanäle außerhalb des Vorab-Abrufs sind in den Einstellungen markiert.
 
+## DayCue-Player
+- **Nichts führt mehr zu YouTube oder Werbetreibenden:** Der YouTube-Rahmen nimmt keinen einzigen Klick, keine Berührung und
+  keinen Tastatur-Fokus mehr an; alles landet bei DayCue. Zusätzlich darf er weder Fenster öffnen noch die Seite umleiten.
+  Titel, Kanallogo und „Weitere Videos“, die YouTube nach Start, Pause oder Befehlen kurz einblendet, werden abgedeckt;
+  Pause und Videoende verdeckt ein eigener Schirm.
+- **Startet direkt:** Nach der Wahl springt die Seite zum Player und das Video läuft. Blockiert der Browser den Autostart,
+  erscheint ein DayCue-Startknopf.
+- **Neue Bedienung:** Lautstärkeregler (am Handy über die Gerätetasten), Untertitel an/aus (Taste „UT“, Sprache im ⚙-Menü),
+  Qualität 360p bis 1080p, Tempo 0,75× bis 2×, Tastatur (Leertaste, ←/→ 10 s, ↑/↓ Lautstärke, M, C, F). Alles wird gemerkt.
+- **Werbung im Video überspringen:** Sponsor-Abschnitte, Eigenwerbung und Abo-Aufrufe werden automatisch übersprungen
+  (Daten der Community-Datenbank SponsorBlock, gelb auf der Zeitleiste). Im ⚙-Menü umstellbar auf „Nur Knopf zeigen“.
+  SponsorBlock erfährt dabei nicht, welches Video läuft (nur ein Hash-Anfang wird abgefragt).
+- **Grenze:** Von YouTube selbst geschaltete Werbespots vor dem Video lassen sich in einem eingebetteten Player nicht
+  überspringen, technisch hat DayCue darauf keinen Zugriff. Anklicken lassen sie sich aber ebenfalls nicht.
+
 ## Korrigiert
 - **Doppeltes Kontingent lag auf Freitag statt Samstag** (die Liste beginnt mit Sonntag). Die unveränderte Standardeinstellung
   wird automatisch auf Samstag umgestellt; eigene Werte bleiben.

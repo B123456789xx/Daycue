@@ -254,15 +254,27 @@ body {
   aspect-ratio: 16 / 9;
   width: 100%;
   background: #000;
+  overflow: hidden;
 }
 
+/* Nie klickbar: Alle Eingaben landen bei DayCue, keine bei YouTube. Breite/Höhe/Skalierung setzt app.js
+   für die gewählte Qualität (YouTube wählt die Qualität nach der Größe des Rahmens). */
 .player-frame-wrap iframe {
   position: absolute;
-  inset: 0;
+  left: 0;
+  top: 0;
   width: 100%;
   height: 100%;
   border: 0;
   display: block;
+  pointer-events: none;
+  transform-origin: 0 0;
+}
+
+.player-frame-wrap:fullscreen {
+  aspect-ratio: auto;
+  display: flex;
+  align-items: center;
 }
 
 .player-touch-shield {
@@ -271,6 +283,24 @@ body {
   z-index: 3;
   background: transparent;
   cursor: pointer;
+}
+
+/* YouTube blendet nach Start, Pause und jedem Befehl einige Sekunden Titel, Kanallogo und „Weitere Videos“ ein.
+   Solange das passiert, deckt diese Maske den oberen und unteren Rand ab. */
+.player-touch-shield::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.35s ease;
+  background:
+    linear-gradient(to bottom, #000 0%, #000 17%, rgba(0, 0, 0, 0) 26%),
+    linear-gradient(to top, #000 0%, #000 34%, rgba(0, 0, 0, 0) 44%);
+}
+
+.player-frame-wrap.yt-chrome-awake .player-touch-shield::before {
+  opacity: 1;
+  transition-duration: 0s;
 }
 
 .player-shield-overlay {
@@ -343,6 +373,171 @@ body {
   height: 5px;
   accent-color: #f3f3f5;
   cursor: pointer;
+}
+
+.ctrl-scrubber-wrap {
+  position: relative;
+  flex: 1;
+  min-width: 60px;
+  display: flex;
+  align-items: center;
+}
+
+.ctrl-scrubber-wrap .ctrl-scrubber {
+  width: 100%;
+  position: relative;
+  z-index: 1;
+}
+
+/* Gelbe Marken auf der Zeitleiste: Sponsor-Abschnitte, die übersprungen werden */
+.ctrl-segments {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 50%;
+  height: 5px;
+  transform: translateY(-50%);
+  pointer-events: none;
+  z-index: 2;
+}
+
+.ctrl-segments span {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  background: #f5c842;
+  border-radius: 2px;
+  opacity: 0.9;
+}
+
+.ctrl-text-btn {
+  width: auto;
+  min-width: 32px;
+  padding: 0 8px;
+  font-size: 0.74rem;
+  letter-spacing: 0.02em;
+}
+
+.ctrl-btn[aria-pressed="true"],
+.ctrl-btn[aria-expanded="true"] {
+  background: #f3f3f5;
+  color: #111114;
+}
+
+.ctrl-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.ctrl-skip {
+  width: auto;
+  padding: 0 10px;
+  font-size: 0.78rem;
+  background: #f5c842;
+  color: #17140a;
+}
+
+.ctrl-skip:hover {
+  background: #ffd95e;
+}
+
+.ctrl-volume {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.ctrl-volume-slider {
+  width: 72px;
+  height: 5px;
+  accent-color: #f3f3f5;
+  cursor: pointer;
+}
+
+/* Touch-Geräte regeln die Lautstärke über die Tasten am Gerät, der Regler wirkt dort nicht */
+@media (hover: none) {
+  .ctrl-volume-slider {
+    display: none;
+  }
+}
+
+.player-menu {
+  position: absolute;
+  right: 12px;
+  bottom: 62px;
+  z-index: 6;
+  width: min(330px, calc(100% - 24px));
+  max-height: calc(100% - 76px);
+  overflow-y: auto;
+  padding: 12px;
+  border-radius: 14px;
+  background: rgba(18, 18, 22, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  color: #f3f3f5;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
+}
+
+.player-menu-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.player-menu-label {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #9d9da8;
+}
+
+.player-menu-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.player-menu-options button {
+  appearance: none;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.06);
+  color: #e6e6ec;
+  border-radius: 999px;
+  padding: 5px 11px;
+  font: inherit;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.player-menu-options button[aria-pressed="true"] {
+  background: #f3f3f5;
+  border-color: #f3f3f5;
+  color: #111114;
+  font-weight: 600;
+}
+
+.player-menu-note {
+  font-size: 0.75rem;
+  color: #9d9da8;
+}
+
+.player-toast {
+  position: absolute;
+  left: 50%;
+  top: 14px;
+  transform: translateX(-50%);
+  z-index: 6;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(18, 18, 22, 0.92);
+  color: #f3f3f5;
+  font-size: 0.82rem;
+  pointer-events: none;
+  white-space: nowrap;
 }
 
 .player-shield-overlay:hover {
@@ -1192,6 +1387,19 @@ html {
   .ctrl-btn {
     width: 38px;
     height: 36px;
+  }
+
+  .ctrl-text-btn,
+  .ctrl-skip {
+    width: auto;
+  }
+
+  .ctrl-time-total {
+    display: none;
+  }
+
+  .player-menu {
+    bottom: 56px;
   }
 
   .pick-tabs {
