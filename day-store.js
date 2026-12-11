@@ -164,13 +164,14 @@ export function normalizeLater(list) {
 
 function createInitialState() {
   return {
-    version: 4,
+    version: 5,
     theme: "dark",
     settings: {
       ...DEFAULT_SETTINGS,
       picks: [...DEFAULT_SETTINGS.picks],
       channels: savedChannels.map((c) => ({ ...c })),
     },
+    knownDefaultIds: savedChannels.map((c) => c.id),
     quotaUnlockRequestAt: null,
     slate: null,
     picks: null,
@@ -210,9 +211,26 @@ export async function loadState() {
 
   const today = getTodayString();
   const rawSettings = raw.settings && typeof raw.settings === "object" ? raw.settings : {};
+  const oldVersion = Number(raw.version) || 0;
+
+  // Bis Version 4 lag das doppelte Kontingent versehentlich auf Freitag statt Samstag (Index 5 = Fr, 6 = Sa).
+  // Nur die unveränderte Standardeinstellung wird korrigiert, eigene Werte bleiben.
+  if (oldVersion < 5 && Array.isArray(rawSettings.picks) && rawSettings.picks.join(",") === "1,1,1,1,1,2,1") {
+    rawSettings.picks = [...DEFAULT_SETTINGS.picks];
+  }
+
+  // Neue Stammkanäle aus selection.js übernehmen, aber nur einmal: Wer einen Kanal entfernt, behält ihn entfernt.
+  const savedList = Array.isArray(rawSettings.channels) ? sanitizeChannels(rawSettings.channels) : base.settings.channels;
+  const known = new Set(Array.isArray(raw.knownDefaultIds) ? raw.knownDefaultIds : savedChannels.map((c) => c.id));
+  for (const channel of savedChannels) {
+    if (known.has(channel.id)) continue;
+    known.add(channel.id);
+    if (!savedList.some((c) => c.id === channel.id)) savedList.push({ ...channel });
+  }
+
   const merged = {
     ...base,
-    version: 4,
+    version: 5,
     theme: raw.theme === "light" ? "light" : "dark",
     settings: {
       count: clampInt(rawSettings.count, 1, 10, DEFAULT_SETTINGS.count),
@@ -221,8 +239,9 @@ export async function loadState() {
       block: typeof rawSettings.block === "boolean" ? rawSettings.block : DEFAULT_SETTINGS.block,
       picks: cleanPicks(rawSettings.picks),
       // Gespeicherte Liste gilt: Entfernte Kanäle bleiben entfernt. Nur ohne Liste gibt es die Stammkanäle.
-      channels: Array.isArray(rawSettings.channels) ? sanitizeChannels(rawSettings.channels) : base.settings.channels,
+      channels: savedList,
     },
+    knownDefaultIds: [...known],
     quotaUnlockRequestAt: typeof raw.quotaUnlockRequestAt === "number" ? raw.quotaUnlockRequestAt : null,
     slate: raw.slate && Array.isArray(raw.slate.videos) ? raw.slate : null,
     picks: raw.picks && typeof raw.picks.day === "string" && Array.isArray(raw.picks.videos) ? raw.picks : null,

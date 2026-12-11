@@ -15,13 +15,16 @@ export const WINDOW_24H_MS = 24 * 60 * 60 * 1000;
 
 export const DEFAULT_SETTINGS = {
   count: 5,
-  picks: [1, 1, 1, 1, 1, 2, 1], // So, Mo, Di, Mi, Do, Fr, Sa
+  picks: [1, 1, 1, 1, 1, 1, 2], // So, Mo, Di, Mi, Do, Fr, Sa (samstags 2)
   maxMinutes: 60,
   cutoffHour: 21,
   block: true,
 };
 
-// Deine 52 Stammkanäle aus daily.json (fest im Git-Repository gespeichert)
+// Deine Stammkanäle. Diese Liste ist die zentrale Stelle:
+//  - GitHub Actions holt genau diese Kanäle vorab in feeds.json (schnell, ohne Proxy).
+//  - Ein hier neu eingetragener Kanal erscheint beim nächsten Öffnen auf jedem Gerät in der Kanalliste.
+//    Kanäle, die du in der App entfernt hast, bleiben entfernt.
 export const savedChannels = [
   { id: "UCOT2iLov0V7Re7ku_3UBtcQ", title: "Hank Green", level: 3 },
   { id: "UCnMZQRyYjizrGD0fueT3o-Q", title: "Rutger Bregman", level: 3 },

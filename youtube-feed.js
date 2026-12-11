@@ -278,6 +278,44 @@ export async function loadChannelFeed(id) {
   return readFeed(response.text, id);
 }
 
+// Vorab geholte Feeds (feeds.json, erzeugt von GitHub Actions alle 2 Stunden, siehe scripts/fetch-feeds.mjs).
+// Rückgabe: { channels: { [id]: { title, videos } }, durations: { [videoId]: Sekunden }, generatedAt } oder null.
+// Älter als 3 Tage gilt die Datei als veraltet; dann laufen die Kanäle wieder über die Proxys.
+const PREBUILT_MAX_AGE_MS = 3 * 24 * 60 * 60 * 1000;
+
+export async function loadPrebuiltFeeds() {
+  try {
+    const response = await fetch("./feeds.json", { cache: "no-cache", signal: AbortSignal.timeout(8000) });
+    if (!response.ok) return null;
+    const data = await response.json();
+    if (!data || typeof data.channels !== "object" || !(Date.now() - Number(data.generatedAt) < PREBUILT_MAX_AGE_MS)) return null;
+    const channels = {};
+    const durations = {};
+    for (const [id, channel] of Object.entries(data.channels)) {
+      if (!channelIdPattern.test(id) || !Array.isArray(channel?.videos)) continue;
+      const title = typeof channel.title === "string" ? channel.title : "";
+      const videos = [];
+      for (const video of channel.videos) {
+        if (!videoIdPattern.test(video?.id ?? "") || typeof video.title !== "string" || !Number.isFinite(video.published)) continue;
+        videos.push({
+          id: video.id,
+          title: video.title,
+          originalTitle: video.title,
+          channelId: id,
+          channel: title,
+          published: video.published,
+          viewCount: Number.isFinite(video.viewCount) ? video.viewCount : null,
+        });
+        if (Number.isFinite(video.duration) && video.duration > 0) durations[video.id] = video.duration;
+      }
+      channels[id] = { title, videos };
+    }
+    return { channels, durations, generatedAt: Number(data.generatedAt) };
+  } catch {
+    return null;
+  }
+}
+
 // Zufällige Reihenfolge der Kanäle, gewichtet nach Priorität (hohe Priorität tendenziell früher).
 function weightedOrder(channels, random) {
   const pool = channels.map((channel) => ({ channel, weight: Math.max(1, Number(channel.level) || 3) }));

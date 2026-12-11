@@ -1,6 +1,6 @@
 // app.js — Hauptsteuerung für DayCue
 
-import { fetchVideoDetails, fetchVideoDuration, fetchVideoStats, loadChannel, loadFeeds } from "./youtube-feed.js";
+import { fetchVideoDetails, fetchVideoDuration, fetchVideoStats, loadChannel, loadFeeds, loadPrebuiltFeeds } from "./youtube-feed.js";
 import {
   buildSlateKey,
   getQuotaWindowStatus,
@@ -31,6 +31,7 @@ let deferredInstallPrompt = null;
 let channelSearchQuery = "";
 let slateJob = null;
 let bannerKind = null;
+let prebuiltIds = null; // Kanäle, die feeds.json enthält (null = Datei nicht verfügbar)
 const startDay = getTodayString();
 
 const $ = (id) => document.getElementById(id);
@@ -250,14 +251,40 @@ async function buildSlate(force, today, key) {
 
     const feedCache = appState.feedCache?.day === today ? appState.feedCache : { day: today, channels: {} };
     appState.feedCache = feedCache;
-    const { videos: candidates } = await loadFeeds(channels, {
-      cache: feedCache.channels,
-      wantVideos: settings.count * 4,
-      wantChannels: settings.count + 3,
-      onProgress: ({ ready, wanted }) => {
-        loadingText.textContent = `Lade Videos … ${ready} von ${wanted} Kanälen`;
-      },
-    });
+
+    // 1. Vorab geholte Feeds von der eigenen Seite (feeds.json): alle Kanäle auf einmal, ohne Proxy.
+    const prebuilt = await loadPrebuiltFeeds();
+    prebuiltIds = prebuilt ? new Set(Object.keys(prebuilt.channels)) : null;
+    const active = channels.filter((c) => Number(c.level) > 0);
+    let candidates = [];
+    if (prebuilt) {
+      Object.assign(appState.durations, prebuilt.durations);
+      for (const channel of active) {
+        const feed = prebuilt.channels[channel.id];
+        if (!feed) continue;
+        feedCache.channels[channel.id] = feed;
+        for (const video of feed.videos) candidates.push({ ...video, channel: channel.title || feed.title || video.channel });
+      }
+    }
+
+    // 2. Kanäle, die nicht in feeds.json stehen (z. B. in der App neu hinzugefügt), wie bisher über die Proxys.
+    const missing = active.filter((c) => !prebuilt?.channels[c.id]);
+    if (missing.length) {
+      try {
+        const { videos } = await loadFeeds(missing, {
+          cache: feedCache.channels,
+          wantVideos: prebuilt ? Math.min(missing.length * 6, 30) : settings.count * 4,
+          wantChannels: prebuilt ? Math.min(missing.length, 6) : settings.count + 3,
+          softDeadlineMs: prebuilt ? 4000 : 8000,
+          onProgress: ({ ready, wanted }) => {
+            loadingText.textContent = `Lade Videos … ${ready} von ${wanted} Kanälen`;
+          },
+        });
+        candidates.push(...videos);
+      } catch (err) {
+        if (!candidates.length) throw err; // ohne feeds.json und ohne Proxy gibt es gar nichts
+      }
+    }
 
     // Beim Neu-Mischen bleiben die bisherigen Vorschläge draußen.
     const excluded = new Set(force && Array.isArray(appState.slate?.videos) ? appState.slate.videos.filter((v) => !v.later).map((v) => v.id) : []);
@@ -856,6 +883,10 @@ function renderChannelList() {
       const li = el("li", "channel-item");
       const meta = el("div", "channel-meta");
       meta.append(el("strong", "", ch.title), el("span", "channel-id", ch.id));
+      if (prebuiltIds && !prebuiltIds.has(ch.id)) {
+        // Steht nicht in selection.js, wird also nicht vorab geholt, sondern langsamer über die Proxys geladen.
+        meta.append(el("span", "channel-id", "Nicht im Vorab-Abruf: in selection.js eintragen, damit er zuverlässig lädt"));
+      }
 
       const controls = el("div", "channel-controls");
       const select = el("select", "priority-select");

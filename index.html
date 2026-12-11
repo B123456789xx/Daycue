@@ -16,6 +16,12 @@
     <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
     <link rel="manifest" href="./app.webmanifest" />
     <link rel="stylesheet" href="./app.css" />
+    <script>
+      // Gespeichertes Farbschema vor dem ersten Zeichnen setzen, damit die Seite nicht kurz dunkel aufblitzt.
+      try {
+        if (localStorage.getItem("daycue-theme") === "light") document.documentElement.setAttribute("data-theme", "light");
+      } catch {}
+    </script>
   </head>
   <body>
     <header class="topbar">

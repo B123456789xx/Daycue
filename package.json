@@ -1,0 +1,9 @@
+{
+  "name": "daycue",
+  "private": true,
+  "type": "module",
+  "description": "Nur für scripts/fetch-feeds.mjs (GitHub Actions). Die App selbst braucht kein npm.",
+  "scripts": {
+    "feeds": "node scripts/fetch-feeds.mjs feeds.json"
+  }
+}

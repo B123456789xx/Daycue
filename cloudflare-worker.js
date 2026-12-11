@@ -39,7 +39,9 @@ export default {
         // Zustimmung zur Cookie-Abfrage, sonst bekommt man in der EU die Abfrageseite statt der Kanalseite
         cookie: "SOCS=CAI; CONSENT=YES+1",
       },
-      cf: { cacheTtl: 300, cacheEverything: true },
+      // Nur gute Antworten 5 Minuten zwischenspeichern. Früher wurde auch YouTubes „Sorry…“-Sperrseite
+      // gespeichert, dann blieb ein Kanal 5 Minuten lang kaputt, selbst wenn YouTube längst wieder antwortete.
+      cf: { cacheTtlByStatus: { "200-299": 300, "400-599": 0 }, cacheEverything: true },
     });
 
     const headers = new Headers(CORS);

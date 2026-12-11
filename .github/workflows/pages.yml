@@ -1,0 +1,57 @@
+# Baut die DayCue-Seite und veröffentlicht sie auf GitHub Pages.
+# Dabei werden die Videofeeds aller Stammkanäle geholt und als feeds.json mitveröffentlicht.
+# Läuft bei jedem Push, alle 2 Stunden und auf Knopfdruck (Actions → „DayCue veröffentlichen“ → Run workflow).
+#
+# Einmalig nötig: Settings → Pages → Build and deployment → Source: „GitHub Actions“.
+
+name: DayCue veröffentlichen
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "7 */2 * * *" # alle 2 Stunden (UTC), um :07
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Seite zusammenstellen
+        run: |
+          mkdir _site
+          rsync -a --exclude '.git' --exclude '.github' --exclude '_site' --exclude 'scripts' \
+            --exclude 'package.json' --exclude '.DS_Store' --exclude 'ÄNDERUNGEN.md' ./ _site/
+
+      - name: Videofeeds holen
+        run: node scripts/fetch-feeds.mjs _site/feeds.json "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/feeds.json"
+
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

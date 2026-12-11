@@ -6,8 +6,13 @@ Bewusste tägliche Videoauswahl ohne Endlos-Feed — läuft komplett im Browser,
 ## So funktioniert es
 - **Tagesauswahl:** Pro Tag eine feste Auswahl (Standard: 5 Vorschläge) aus deinen Kanälen. Je Wochentag legst du fest,
   wie viele Videos du wählen darfst (`0` = YouTube-freier Tag). Danach ist der Rest des Tages gesperrt.
-- **Kanäle:** 52 Stammkanäle beim ersten Start (`selection.js`, `savedChannels`). Danach gilt deine gespeicherte Liste:
-  Entfernte Kanäle bleiben entfernt. Neue Kanäle per @Name, Link oder Channel-ID.
+- **Kanäle:** Die Stammkanäle stehen in `selection.js` (`savedChannels`). Danach gilt die gespeicherte Liste auf jedem Gerät:
+  Entfernte Kanäle bleiben entfernt. Ein neu in `selection.js` eingetragener Kanal erscheint beim nächsten Öffnen auf allen
+  Geräten. In der App hinzugefügte Kanäle (per @Name, Link oder Channel-ID) laden über die Proxys, also langsamer und
+  unzuverlässiger; dauerhaft gehören sie in `selection.js`.
+- **Vorab-Abruf (`feeds.json`):** GitHub Actions holt alle 2 Stunden die Videos aller Stammkanäle samt Länge und Aufrufen und
+  veröffentlicht sie als `feeds.json` mit der Seite. Die App liest beim Öffnen nur diese Datei, ohne Proxy und ohne Cloudflare.
+  Fehlt die Datei oder ist sie älter als 3 Tage, lädt die App wie früher über die Proxys.
 - **Vorschaukarten:** Jede Karte zeigt unten rechts auf dem Bild die Videolänge, darunter Aufrufe, Likes und Dislikes.
   Die Länge liest ein unsichtbarer Player aus, der nichts abspielt. Likes und Dislikes kommen von *Return YouTube Dislike*.
 - **Videolänge:** Die Längenbegrenzung wird vor der Auswahl geprüft; zu lange Videos werden ersetzt. Die App wartet dafür
@@ -22,12 +27,21 @@ Bewusste tägliche Videoauswahl ohne Endlos-Feed — läuft komplett im Browser,
 - **Zeitzone:** Tageswechsel und Sperrzeit richten sich immer nach deutscher Zeit (Europa/Berlin).
 
 ## Veröffentlichen
-1. Repository auf GitHub hochladen (GitHub Desktop → *Publish repository*).
-2. Auf github.com: **Settings → Pages → Build and deployment → Deploy from a branch → `main` / `(root)`**.
-3. Die App liegt danach unter `https://<dein-name>.github.io/<repo-name>/`.
+1. Änderungen per GitHub Desktop committen und pushen.
+2. Einmalig auf github.com: **Settings → Pages → Build and deployment → Source: „GitHub Actions“**.
+   Ab dann baut `.github/workflows/pages.yml` die Seite bei jedem Push und alle 2 Stunden neu, inklusive `feeds.json`.
+3. Den ersten Lauf startest du unter **Actions → „DayCue veröffentlichen“ → Run workflow**. Unter dem Lauf steht im Schritt
+   „Videofeeds holen“, wie viele Kanäle geklappt haben.
+4. Die App liegt unter `https://<dein-name>.github.io/<repo-name>/`.
 
-## Eigener Proxy (empfohlen, kostenlos, ca. 5 Minuten)
-Damit klappt das Hinzufügen von Kanälen per @Name oder Link zuverlässig. Der Proxy ist ein winziges Cloudflare-Programm, das nur
+GitHub pausiert Zeitpläne in Repos, an denen 60 Tage lang nichts geändert wurde. Dann einmal unter *Actions* auf
+„Enable workflow“ klicken oder irgendetwas committen.
+
+Lokal testen: `node scripts/fetch-feeds.mjs feeds.json` erzeugt die Datei (wird nicht eingecheckt, siehe `.gitignore`).
+
+## Eigener Proxy (optional, nur noch Ausweichweg)
+Seit dem Vorab-Abruf braucht die App den Proxy nur noch für Kanäle außerhalb von `selection.js` und zum Hinzufügen per
+@Name oder Link. YouTube sperrt Cloudflare-Adressen zeitweise; dann hilft er nicht. Der Proxy ist ein winziges Cloudflare-Programm, das nur
 YouTube-Adressen weiterreicht.
 1. Kostenloses Konto auf dash.cloudflare.com anlegen und einloggen.
 2. **Workers & Pages → Create → Hello World → Deploy.**
@@ -66,5 +80,6 @@ dem Desktop in YouTube auf der Kanalseite unter der Beschreibung (*Mehr → Kana
 | `day-store.js` | Speichern/Laden, Tageskontingent, Sperre, Streak |
 | `youtube-feed.js` | Kanäle, Feeds und Videodaten über Proxys |
 | `config.js` | Optionaler eigener Proxy |
+| `scripts/fetch-feeds.mjs`, `.github/workflows/pages.yml` | Vorab-Abruf der Feeds und Veröffentlichung per GitHub Actions |
 | `cloudflare-worker.js` | Code für den eigenen Proxy (wird bei Cloudflare eingefügt, nicht von der App geladen) |
 | `sw.js`, `app.webmanifest` | Offline-Hülle und Installation als App |
