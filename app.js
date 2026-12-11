@@ -673,10 +673,38 @@ function showPlayerToast(text, ms = 2200) {
   toastTimer = setTimeout(() => playerToast.classList.add("hidden"), ms);
 }
 
-function showShield(title, sub) {
-  $("player-shield-title").textContent = title;
-  $("player-shield-sub").textContent = sub;
+function showShield(kind = "play") {
+  const replay = kind === "replay";
+  $("shield-icon-play").classList.toggle("hidden", replay);
+  $("shield-icon-replay").classList.toggle("hidden", !replay);
+  shieldOverlay.setAttribute("aria-label", replay ? "Noch einmal ansehen" : "Abspielen");
   shieldOverlay.classList.remove("hidden");
+}
+
+// --- YouTube-Werbung vor dem Video ----------------------------------------------------------------
+// Läuft ein Werbespot, meldet YouTube für das eigentliche Video keinen Fortschritt. Bleibt das nach dem Start
+// einige Sekunden so, bietet DayCue an, die Klicksperre kurz zu lösen. Sobald dein Video läuft, ist sie wieder zu.
+
+let adWatchTimer = null;
+
+function watchForAd() {
+  clearTimeout(adWatchTimer);
+  const videoId = activeVideoId;
+  adWatchTimer = setTimeout(() => {
+    if (activeVideoId === videoId && !ytEverPlayed && shieldOverlay.classList.contains("hidden")) $("player-ad-unlock").classList.remove("hidden");
+  }, 4000);
+}
+
+function setAdUnlocked(on) {
+  frameWrap.classList.toggle("ad-unlocked", on);
+  $("player-ad-unlock").textContent = on ? "Fertig, Sperre wieder an" : "Werbung? Überspringen-Knopf freigeben";
+  if (on) showPlayerToast("Klicks frei: Tippe bei YouTube auf „Überspringen“", 4000);
+}
+
+function endAdUnlock() {
+  clearTimeout(adWatchTimer);
+  $("player-ad-unlock").classList.add("hidden");
+  setAdUnlocked(false);
 }
 
 // Rahmengröße für die gewählte Qualität setzen und auf die sichtbare Fläche einpassen.
@@ -964,13 +992,14 @@ function handleYtMessage(event) {
       customControls.classList.remove("hidden");
       if (state === 1) {
         ytEverPlayed = true;
+        endAdUnlock();
         clearTimeout(autoplayCheckTimer);
         shieldOverlay.classList.add("hidden");
       } else if (state === 2) {
-        showShield("Video pausiert", "Klicken zum Weiterspielen");
+        showShield("play");
       } else {
         // Ende: Der Schirm verdeckt YouTubes Endbildschirm mit weiteren Videos vollständig.
-        showShield("Video beendet", "Noch einmal ansehen");
+        showShield("replay");
       }
     }
   }
@@ -1035,13 +1064,15 @@ function reloadEmbed(video, autoplay, startAt = 0) {
   ytIframe.src = embedUrl(video.id, autoplay, startAt);
   startYoutubeHandshake();
   clearTimeout(autoplayCheckTimer);
+  endAdUnlock();
   if (autoplay) {
+    watchForAd();
     // Blockiert der Browser den automatischen Start, erscheint ein eigener Startknopf statt YouTubes Vorschaubild.
     autoplayCheckTimer = setTimeout(() => {
-      if (!ytPlaying && activeVideoId === video.id) showShield("Bereit", "Klicken zum Abspielen");
+      if (!ytPlaying && !ytEverPlayed && activeVideoId === video.id && !frameWrap.classList.contains("ad-unlocked")) showShield("play");
     }, 3500);
   } else {
-    showShield(startAt > 0 ? "Video pausiert" : "Bereit", startAt > 0 ? "Klicken zum Weiterspielen" : "Klicken zum Abspielen");
+    showShield("play");
   }
 }
 
@@ -1103,6 +1134,7 @@ function bindPlayerEvents() {
 
   const play = () => {
     shieldOverlay.classList.add("hidden");
+    if (!ytEverPlayed) watchForAd();
     if (ytDuration > 0 && ytCurrentTime >= ytDuration - 1) sendYtCommand("seekTo", [0, true]);
     sendYtCommand("playVideo");
   };
@@ -1116,6 +1148,9 @@ function bindPlayerEvents() {
   });
   touchShield.addEventListener("dblclick", () => btnFullscreen.click());
   btnPlayPause.addEventListener("click", togglePlayPause);
+  $("ctrl-back").addEventListener("click", () => seekTo(Math.max(0, ytCurrentTime - 5)));
+  $("ctrl-forward").addEventListener("click", () => seekTo(Math.min(ytDuration || Infinity, ytCurrentTime + 5)));
+  $("player-ad-unlock").addEventListener("click", () => setAdUnlocked(!frameWrap.classList.contains("ad-unlocked")));
   shieldOverlay.addEventListener("click", () => {
     setMenuOpen(false);
     play();
@@ -1170,7 +1205,7 @@ function bindPlayerEvents() {
   }
   new ResizeObserver(() => applyFrameSize()).observe(frameWrap);
 
-  // Tastatur wie gewohnt: Leertaste/K Pause, ←/→ 10 s, ↑/↓ Lautstärke, M Ton, C Untertitel, F Vollbild.
+  // Tastatur wie gewohnt: Leertaste/K Pause, ←/→ 5 s, ↑/↓ Lautstärke, M Ton, C Untertitel, F Vollbild.
   document.addEventListener("keydown", (event) => {
     if ($("player-section").classList.contains("hidden") || !ytIframe.getAttribute("src")) return;
     if (event.metaKey || event.ctrlKey || event.altKey) return;
@@ -1180,8 +1215,8 @@ function bindPlayerEvents() {
     const actions = {
       " ": togglePlayPause,
       k: togglePlayPause,
-      arrowleft: () => seekTo(Math.max(0, ytCurrentTime - 10)),
-      arrowright: () => seekTo(Math.min(ytDuration || Infinity, ytCurrentTime + 10)),
+      arrowleft: () => seekTo(Math.max(0, ytCurrentTime - 5)),
+      arrowright: () => seekTo(Math.min(ytDuration || Infinity, ytCurrentTime + 5)),
       arrowup: () => changeVolume(10),
       arrowdown: () => changeVolume(-10),
       m: toggleMute,

@@ -71,10 +71,15 @@
           <div id="player-touch-shield" class="player-touch-shield hidden" aria-label="Video pausieren oder fortsetzen"></div>
 
           <!-- Verdeckt beim Pausieren und am Ende komplett "Weitere Videos" & Empfehlungen -->
-          <button id="player-shield-overlay" class="player-shield-overlay hidden" type="button">
-            <span class="shield-badge" id="player-shield-title">Video pausiert</span>
-            <span class="shield-sub" id="player-shield-sub">Klicken zum Weiterspielen</span>
+          <button id="player-shield-overlay" class="player-shield-overlay hidden" type="button" aria-label="Abspielen">
+            <span class="shield-play" aria-hidden="true">
+              <svg id="shield-icon-play" viewBox="0 0 24 24"><path d="M8 5.14v13.72a1 1 0 0 0 1.52.85l11.1-6.86a1 1 0 0 0 0-1.7L9.52 4.29A1 1 0 0 0 8 5.14Z" /></svg>
+              <svg id="shield-icon-replay" class="hidden" viewBox="0 0 24 24"><path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8Z" /></svg>
+            </span>
           </button>
+
+          <!-- Erscheint nur, wenn YouTube vor dem Video Werbung zeigt: gibt kurz Klicks frei, damit du „Überspringen“ drücken kannst -->
+          <button id="player-ad-unlock" class="player-ad-unlock hidden" type="button">Werbung? Überspringen-Knopf freigeben</button>
 
           <!-- Kurzer Hinweis, z. B. „Sponsor übersprungen“ -->
           <div id="player-toast" class="player-toast hidden" role="status" aria-live="polite"></div>
@@ -101,7 +106,13 @@
 
           <!-- Eigene ablenkungsfreie DayCue-Steuerleiste (kein YouTube-Button, keine Empfehlungen) -->
           <div id="player-custom-controls" class="player-custom-controls hidden">
+            <button id="ctrl-back" class="ctrl-btn ctrl-seek" type="button" aria-label="5 Sekunden zurück">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2L7 6l5 4V7a6 6 0 1 1-6 6H4a8 8 0 1 0 8-8Z" /></svg><span>5</span>
+            </button>
             <button id="ctrl-play-pause" class="ctrl-btn" type="button" aria-label="Abspielen oder Pausieren">❚❚</button>
+            <button id="ctrl-forward" class="ctrl-btn ctrl-seek" type="button" aria-label="5 Sekunden vor">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5V2l5 4-5 4V7a6 6 0 1 0 6 6h2a8 8 0 1 1-8-8Z" /></svg><span>5</span>
+            </button>
             <span id="ctrl-time-current" class="ctrl-time">0:00</span>
             <div class="ctrl-scrubber-wrap">
               <div id="ctrl-segments" class="ctrl-segments" aria-hidden="true"></div>

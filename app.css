@@ -308,9 +308,9 @@ body {
   inset: 0;
   z-index: 4;
   border: 0;
-  background: rgba(14, 14, 16, 0.9);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
+  background: rgba(8, 8, 10, 0.72);
+  backdrop-filter: blur(22px);
+  -webkit-backdrop-filter: blur(22px);
   color: #f3f3f5;
   display: flex;
   flex-direction: column;
@@ -538,6 +538,80 @@ body {
   font-size: 0.82rem;
   pointer-events: none;
   white-space: nowrap;
+}
+
+/* Runder Play-Knopf in der Mitte, wie man ihn kennt */
+.shield-play {
+  width: 76px;
+  height: 76px;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  display: grid;
+  place-items: center;
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+
+.shield-play svg {
+  width: 36px;
+  height: 36px;
+  fill: #fff;
+}
+
+.shield-play #shield-icon-play {
+  margin-left: 4px;
+}
+
+.player-shield-overlay:hover .shield-play {
+  transform: scale(1.07);
+  background: rgba(255, 255, 255, 0.24);
+}
+
+.ctrl-seek {
+  position: relative;
+}
+
+.ctrl-seek svg {
+  width: 22px;
+  height: 22px;
+  fill: currentColor;
+}
+
+.ctrl-seek span {
+  position: absolute;
+  font-size: 0.5rem;
+  font-weight: 700;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -22%);
+}
+
+/* Während YouTube-Werbung: Klicks gehen durch, damit „Überspringen“ erreichbar ist.
+   Links der Werbung öffnen trotzdem nichts, weil der Rahmen keine Fenster öffnen darf. */
+.player-frame-wrap.ad-unlocked iframe {
+  pointer-events: auto;
+}
+
+.player-frame-wrap.ad-unlocked .player-touch-shield,
+.player-frame-wrap.ad-unlocked .player-shield-overlay {
+  display: none;
+}
+
+.player-ad-unlock {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 6;
+  appearance: none;
+  border: 0;
+  border-radius: 999px;
+  padding: 7px 13px;
+  background: #f5c842;
+  color: #17140a;
+  font: inherit;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 .player-shield-overlay:hover {
@@ -1406,8 +1480,9 @@ html {
     padding: 12px 16px 0;
   }
 
-  .shield-badge {
-    font-size: 1.08rem;
+  .shield-play {
+    width: 64px;
+    height: 64px;
   }
 
   /* Statistik unten: zwei Spalten statt wild umbrechender Trennstriche */
